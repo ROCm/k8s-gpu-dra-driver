@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
@@ -226,4 +227,42 @@ func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
 		assert.Equal(t, want.SyntheticPartition.SimdUnits, got.SyntheticPartition.SimdUnits, name)
 		assert.Equal(t, want.SyntheticPartition.ComputeUnits, got.SyntheticPartition.ComputeUnits, name)
 	}
+}
+
+func TestGetVFIOParentInfoForVF(t *testing.T) {
+	root := t.TempDir()
+	amdgpu.SetSysfsRoot(root)
+	t.Cleanup(amdgpu.ResetSysfsRoot)
+
+	devices := filepath.Join(root, "sys/bus/pci/devices")
+	pf := filepath.Join(devices, "0000:01:00.0")
+	vf := filepath.Join(devices, "0000:01:00.2")
+	require.NoError(t, os.MkdirAll(pf, 0o755))
+	require.NoError(t, os.MkdirAll(vf, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pf, "sriov_totalvfs"), []byte("8\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pf, "sriov_numvfs"), []byte("4\n"), 0o644))
+	require.NoError(t, os.Symlink("../0000:01:00.0", filepath.Join(vf, "physfn")))
+
+	isVF, parent, total, active := getVFIOParentInfo("0000:01:00.2")
+	assert.Equal(t, "0000:01:00.0", parent)
+	assert.Equal(t, 8, total)
+	assert.Equal(t, 4, active)
+	assert.True(t, isVF)
+}
+
+func TestGetVFIOParentInfoForPF(t *testing.T) {
+	root := t.TempDir()
+	amdgpu.SetSysfsRoot(root)
+	t.Cleanup(amdgpu.ResetSysfsRoot)
+
+	pf := filepath.Join(root, "sys/bus/pci/devices/0000:01:00.0")
+	require.NoError(t, os.MkdirAll(pf, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pf, "sriov_totalvfs"), []byte("4\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pf, "sriov_numvfs"), []byte("2\n"), 0o644))
+
+	isVF, parent, total, active := getVFIOParentInfo("0000:01:00.0")
+	assert.Equal(t, "0000:01:00.0", parent)
+	assert.Equal(t, 4, total)
+	assert.Equal(t, 2, active)
+	assert.False(t, isVF)
 }
