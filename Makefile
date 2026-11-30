@@ -81,7 +81,7 @@ endif
 cmds: $(CMD_TARGETS)
 $(CMD_TARGETS): cmd-%:
 	CGO_LDFLAGS_ALLOW='-Wl,--unresolved-symbols=ignore-in-object-files' GOOS=$(GOOS) \
-		go build -ldflags "-s -w -X main.version=$(VERSION)" $(COMMAND_BUILD_OPTIONS) $(MODULE)/cmd/$(*)
+		go build -ldflags "-s -w -X main.version=$(PROJECT_VERSION)" $(COMMAND_BUILD_OPTIONS) $(MODULE)/cmd/$(*)
 
 build:
 	@echo "Running repository build script: scripts/build-driver-image.sh"
@@ -203,8 +203,8 @@ push: build
 DRIVER_NAME ?= k8s-gpu-dra-driver
 CHART_DIR ?= $(CURDIR)/helm-charts-k8s
 
-# Derive CHART_VERSION if not provided by reading Chart.yaml's version field
-CHART_VERSION ?= $(shell sed -n 's/^version:[[:space:]]*//p' $(CHART_DIR)/Chart.yaml 2>/dev/null)
+# Chart version/appVersion follow PROJECT_VERSION unless CHART_VERSION is set.
+CHART_VERSION ?= $(PROJECT_VERSION)
 
 HELM_PACKAGE_NAME = $(DRIVER_NAME)-helm-k8s-$(CHART_VERSION).tgz
 HELM_PACKAGE_PATH = $(CHART_DIR)/$(HELM_PACKAGE_NAME)

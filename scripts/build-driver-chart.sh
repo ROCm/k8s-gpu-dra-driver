@@ -24,20 +24,19 @@ source "${SCRIPT_DIR}/common.sh"
 CHART_DIR="${PROJECT_DIR}/helm-charts-k8s"
 CHART_NAME="${DRIVER_NAME}"
 
-if [[ -z "${VERSION:-}" ]]; then
+# Chart version/appVersion: CHART_VERSION if set, else PROJECT_VERSION (env.sh
+# default), else the version in Chart.yaml.
+: "${CHART_VERSION:=${PROJECT_VERSION:-}}"
+if [[ -z "${CHART_VERSION}" ]]; then
   if [[ -f "${CHART_DIR}/Chart.yaml" ]]; then
-    if command -v helm >/dev/null 2>&1; then
-      VERSION="$(helm show chart "${CHART_DIR}" 2>/dev/null | sed -n 's/^version: //p')"
-    else
-      echo "ERROR: helm binary not found in PATH; cannot derive VERSION" >&2
-    fi
+    CHART_VERSION="$(helm show chart "${CHART_DIR}" 2>/dev/null | sed -n 's/^version: //p')"
   fi
-  if [[ -z "${VERSION}" ]]; then
-    echo "ERROR: Could not derive VERSION; set VERSION explicitly." >&2
+  if [[ -z "${CHART_VERSION}" ]]; then
+    echo "ERROR: Could not derive the chart version; set PROJECT_VERSION or CHART_VERSION." >&2
     exit 1
   fi
 fi
 
-echo "Packaging Helm chart ${CHART_NAME} version ${VERSION} from ${CHART_DIR}" >&2
-helm package --version "${VERSION}" --app-version "${VERSION}" "${CHART_DIR}" >/dev/null
-echo "${CHART_NAME}-${VERSION}.tgz"
+echo "Packaging Helm chart ${CHART_NAME} version ${CHART_VERSION} from ${CHART_DIR}" >&2
+helm package --version "${CHART_VERSION}" --app-version "${CHART_VERSION}" "${CHART_DIR}" >/dev/null
+echo "${CHART_NAME}-${CHART_VERSION}.tgz"
