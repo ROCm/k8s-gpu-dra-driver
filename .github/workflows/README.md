@@ -6,7 +6,7 @@ This repository uses three GitHub Actions workflows that together handle continu
 
 ### CI (`ci.yaml`)
 
-**Trigger:** Pull requests targeting `develop`, `main`, or `release-v*` branches.
+**Trigger:** Pull requests targeting `main` or `release-v*` branches.
 
 Runs two jobs in parallel:
 
@@ -17,13 +17,13 @@ Runs two jobs in parallel:
 
 ### Image (`image.yaml`)
 
-**Trigger:** Pushes to `develop` or `release-v*` branches, and pull requests with the `ci-run` label.
+**Trigger:** Pushes to `main` or `release-v*` branches, and pull requests with the `ci-run` label.
 
 Uses a concurrency group per branch to serialize builds and prevent tag race conditions.
 
 | Job | When it runs | What it does |
 |-----|-------------|-------------|
-| **Auto Tag** | Push events only | Computes and pushes an auto-incrementing git tag. On `develop` this produces `develop-N` tags. On `release-v*` branches this produces `vX.Y.Z-N` build tags. |
+| **Auto Tag** | Push events only | Computes and pushes an auto-incrementing git tag. On `main` this produces `main-N` tags. On `release-v*` branches this produces `vX.Y.Z-N` build tags. |
 | **Build & Push** | Push events (after Auto Tag) | Builds the container image and pushes it to `docker.io/amdpsdo/k8s-gpu-dra-driver:<tag>`. |
 | **PR Build** | PRs labeled `ci-run` | Builds the container image tagged `pr-<number>` **without pushing** — validates that the image builds successfully. |
 
@@ -46,8 +46,8 @@ PR opened/updated
   └─► CI: lint + test
   └─► Image (if labeled "ci-run"): build without push
 
-Merge to develop
-  └─► Image: auto-tag (develop-N) → build & push to amdpsdo
+Merge to main
+  └─► Image: auto-tag (main-N) → build & push to amdpsdo
 
 Merge to release-v*
   └─► Image: auto-tag (vX.Y.Z-N) → build & push to amdpsdo
