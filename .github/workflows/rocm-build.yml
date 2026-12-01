@@ -1,17 +1,17 @@
 name: DRA Build
 
 # Builds DRA container image and Helm chart against a ROCm tarball.
-# Job graph: read-version → resolve (shared) → build-dra + build-helm → publish (shared) → results
+# Job graph: quartz-check + read-version → resolve (shared) → build-dra + build-helm → publish (shared) → results
 # Triggers: nightly (cron), PR (path-filtered), manual re-trigger (workflow_dispatch)
+# Artifacts land in S3 and are pushed to amdpsdo and rocm (tagged nightly-<date>).
 
 on:
   schedule:
-    - cron: '0 13 * * *'
+    - cron: '0 7 * * *'
 
   pull_request:
     branches:
-      - develop
-      - 'release-*'
+      - '**'
     paths:
       - '.github/workflows/rocm-build.yml'
       - '.github/workflows/_build-dra.yml'
@@ -41,10 +41,13 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
-  actions: write
 
 jobs:
+
+  quartz-check:
+    name: Quartz nightly check
+    if: github.event_name == 'schedule'
+    uses: ROCm/common-infra-operator/.github/workflows/quartz-check.yml@9c6a249c7abb8bda28b2940dbb536e22e56f3dce
 
   read-version:
     name: Read version from env.sh
@@ -53,17 +56,22 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       tarball_url: ${{ steps.v.outputs.tarball_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: v
         run: |
           source env.sh
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version=${PROJECT_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tarball_url=${ROCM_TARBALL_URL}" >> "$GITHUB_OUTPUT"
 
   resolve:
     name: Resolve
-    needs: read-version
-    uses: ROCm/common-infra-operator/.github/workflows/rocm-resolve.yml@d2e10a71e2af56af1fa0177901570daa75e8ac2b
+    needs: [read-version, quartz-check]
+    if: always() && (needs.quartz-check.result == 'skipped' || needs.quartz-check.outputs.rocm_ready == 'true')
+    permissions:
+      contents: read
+      id-token: write
+      actions: write
+    uses: ROCm/common-infra-operator/.github/workflows/rocm-resolve.yml@9c6a249c7abb8bda28b2940dbb536e22e56f3dce
     with:
       component: dra
       version: ${{ needs.read-version.outputs.version }}
@@ -79,7 +87,13 @@ jobs:
   build-dra:
     name: Build DRA
     needs: resolve
-    if: needs.resolve.outputs.build_needed == 'true'
+    permissions:
+      contents: read
+      actions: write
+    if: >-
+      always()
+      && needs.resolve.result == 'success'
+      && needs.resolve.outputs.build_needed == 'true'
     uses: ./.github/workflows/_build-dra.yml
     with:
       image_tag:        ${{ needs.resolve.outputs.image_tag }}
@@ -90,7 +104,13 @@ jobs:
   build-helm:
     name: Build Helm Chart
     needs: resolve
-    if: needs.resolve.outputs.build_needed == 'true'
+    permissions:
+      contents: read
+      actions: write
+    if: >-
+      always()
+      && needs.resolve.result == 'success'
+      && needs.resolve.outputs.build_needed == 'true'
     uses: ./.github/workflows/_build-helm.yml
     with:
       image_tag: ${{ needs.resolve.outputs.image_tag }}
@@ -100,12 +120,16 @@ jobs:
   publish:
     name: Publish
     needs: [resolve, build-dra, build-helm]
+    permissions:
+      contents: read
+      id-token: write
+      actions: write
     if: >-
       always() && needs.resolve.outputs.build_needed == 'true'
       && github.event_name != 'pull_request'
       && (needs.build-dra.result == 'success'
       || needs.build-helm.result == 'success')
-    uses: ROCm/common-infra-operator/.github/workflows/rocm-publish.yml@d2e10a71e2af56af1fa0177901570daa75e8ac2b
+    uses: ROCm/common-infra-operator/.github/workflows/rocm-publish.yml@9c6a249c7abb8bda28b2940dbb536e22e56f3dce
     with:
       component: dra
       image_tag:            ${{ needs.resolve.outputs.image_tag }}
@@ -122,6 +146,7 @@ jobs:
       s3_file_globs: "*.tar.gz,*.tgz"
       docker_images: |
         k8s-gpu-dra-driver-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}.tar.gz|rocm/k8s-gpu-dra-driver:${{ needs.resolve.outputs.image_tag }}|amdpsdo/k8s-gpu-dra-driver:${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}|true
+        k8s-gpu-dra-driver-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}.tar.gz|rocm/k8s-gpu-dra-driver:${{ needs.resolve.outputs.image_tag }}|rocm/k8s-gpu-dra-driver:nightly-${{ needs.resolve.outputs.nightly_tag }}|true
     secrets:
       ROCK_CI_S3_SECRET: ${{ secrets.ROCK_CI_S3_SECRET }}
       DOCKER_TOKEN:      ${{ secrets.DOCKER_TOKEN }}

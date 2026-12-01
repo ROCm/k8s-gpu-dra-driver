@@ -28,10 +28,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Free up runner disk space
-        uses: ROCm/common-infra-operator/.github/actions/free-disk-space@d2e10a71e2af56af1fa0177901570daa75e8ac2b
+        uses: ROCm/common-infra-operator/.github/actions/free-disk-space@9c6a249c7abb8bda28b2940dbb536e22e56f3dce
 
       - name: Fetch ROCm tarball
         env:
@@ -39,9 +39,13 @@ jobs:
           ROCM_TARBALL_FORCE: "1"
         run: make rocm-tarball-fetch
 
+      # PROJECT_VERSION reaches the Dockerfile's `LABEL version=` build-arg. env.mk is generated
+      # with `?=`, so this overrides env.sh's default on a pre-release dispatch.
       - name: Build and archive DRA driver image
         env:
           DRIVER_IMAGE_TAG: ${{ inputs.image_tag }}
+          PROJECT_VERSION:  ${{ inputs.version }}
+          RELEASE:          ${{ inputs.version }}-${{ inputs.suffix }}
         run: make archive
 
       - name: Stage artifact with final name
@@ -55,7 +59,7 @@ jobs:
           mv "build/k8s-gpu-dra-driver-${IMAGE_TAG}.tar.gz" \
              "staging/k8s-gpu-dra-driver-${DRA_VERSION}-${SUFFIX}.tar.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-dra-${{ inputs.image_tag }}
           retention-days: 1

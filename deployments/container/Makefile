@@ -36,6 +36,7 @@ include $(CURDIR)/env.mk
 
 DRIVER_IMAGE_TAG ?= $(PROJECT_VERSION)
 IMAGE ?= $(DRIVER_IMAGE_REGISTRY)/$(DRIVER_IMAGE_NAME):$(DRIVER_IMAGE_TAG)
+RELEASE ?= latest
 
 ##### Public rules #####
 .PHONY: $(DISTRIBUTIONS)
@@ -54,6 +55,7 @@ $(DISTRIBUTIONS):
 		--build-arg GOLANG_VERSION="$(GOLANG_VERSION)" \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		--build-arg PROJECT_VERSION="$(PROJECT_VERSION)" \
+		--build-arg RELEASE="$(RELEASE)" \
 		-f $(DOCKERFILE) \
 		$(CURDIR)
 
