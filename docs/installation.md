@@ -120,11 +120,10 @@ For an end-to-end walkthrough of creating a kind cluster, loading the driver ima
 
 ### Driver prerequisite
 
-The DRA driver relies on the `amdgpu` kernel driver to enumerate GPU devices.
-The Helm chart enforces this by running a `driver-init` init container in the
-kubelet plugin DaemonSet pod. This container polls `/sys/class/kfd` and
-`/sys/module/amdgpu/drivers/` and blocks the plugin from starting until the
-kernel driver is loaded.
+The DRA driver supports GPUs managed by either `amdgpu` or GIM. The Helm chart
+runs a `driver-init` init container in the kubelet plugin DaemonSet pod. It lets
+the plugin start when `/sys/module/gim` exists, or when both
+`/sys/class/kfd` and `/sys/module/amdgpu/drivers/` exist.
 
 ### VFIO passthrough
 
