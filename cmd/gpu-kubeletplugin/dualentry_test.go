@@ -319,7 +319,7 @@ func TestDirectVFIOSibling_FailedRollbackSurvivesRestart(t *testing.T) {
 		},
 	}
 	claim := convertClaim("claim-uid", name)
-	claim.Status.Allocation.Devices.Config[0].DeviceConfiguration.Opaque.Parameters.Raw = []byte(`{"apiVersion":"gpu.resource.amd.com/v1alpha1","kind":"VfioDeviceConfig","iommu":{"backendPolicy":"RequireIommuFD"}}`)
+	claim.Status.Allocation.Devices.Config[0].Opaque.Parameters.Raw = []byte(`{"apiVersion":"gpu.resource.amd.com/v1alpha1","kind":"VfioDeviceConfig","iommu":{"backendPolicy":"RequireIommuFD"}}`)
 	_, err := state.Prepare(claim)
 	require.ErrorContains(t, err, "VFIO rollback incomplete")
 	assert.NotContains(t, readCheckpoint(t, state).V1.PreparedClaims, "claim-uid")
