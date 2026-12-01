@@ -145,8 +145,8 @@ jobs:
         build-helm-${{ needs.resolve.outputs.image_tag }}
       s3_file_globs: "*.tar.gz,*.tgz"
       docker_images: |
-        k8s-gpu-dra-driver-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}.tar.gz|rocm/k8s-gpu-dra-driver:${{ needs.resolve.outputs.image_tag }}|amdpsdo/k8s-gpu-dra-driver:${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}|true
-        k8s-gpu-dra-driver-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}.tar.gz|rocm/k8s-gpu-dra-driver:${{ needs.resolve.outputs.image_tag }}|rocm/k8s-gpu-dra-driver:nightly-${{ needs.resolve.outputs.nightly_tag }}|true
+        k8s-gpu-dra-driver-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}.tar.gz|rocm/k8s-gpu-dra-driver:${{ needs.resolve.outputs.image_tag }}|amdpsdo/k8s-gpu-dra-driver:${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}|false
+        k8s-gpu-dra-driver-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.suffix }}.tar.gz|rocm/k8s-gpu-dra-driver:${{ needs.resolve.outputs.image_tag }}|rocm/k8s-gpu-dra-driver:nightly-${{ needs.resolve.outputs.nightly_tag }}|false
     secrets:
       ROCK_CI_S3_SECRET: ${{ secrets.ROCK_CI_S3_SECRET }}
       DOCKER_TOKEN:      ${{ secrets.DOCKER_TOKEN }}
