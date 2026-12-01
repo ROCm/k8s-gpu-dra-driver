@@ -321,6 +321,7 @@ func TestReadSRIOVNumVFs(t *testing.T) {
 		"0 VFs active": {fileContent: "0\n", createFile: true, expected: 0},
 		"file missing": {createFile: false, expected: 0},
 		"malformed":    {fileContent: "bad\n", createFile: true, expectErr: true},
+		"out of range": {fileContent: "9223372036854775808\n", createFile: true, expectErr: true},
 		"negative":     {fileContent: "-1\n", createFile: true, expectErr: true},
 		"empty":        {fileContent: "\n", createFile: true, expectErr: true},
 	}
