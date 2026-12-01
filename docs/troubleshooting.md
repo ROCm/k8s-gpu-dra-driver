@@ -33,14 +33,14 @@ kubectl describe pod <name>
 
 ### Driver pod stuck in Init state
 
-**Symptom:** Pod shows `Init:0/1` and the init container keeps restarting.
+**Symptom:** Pod remains at `Init:0/1` while the `driver-init` container waits.
 
-**Cause:** The `amdgpu` kernel module is not loaded on the node. The init container waits for `/sys/class/kfd` and `/sys/module/amdgpu/drivers/` to appear before allowing the driver to start.
+**Cause:** Neither supported GPU driver path is ready on the node. The init container allows startup when `/sys/module/gim` exists, or when both `/sys/class/kfd` and `/sys/module/amdgpu/drivers/` exist.
 
 **Resolution:**
-1. Check if the kernel driver is loaded: `lsmod | grep amdgpu`
-2. If missing, install the ROCm or `amdgpu-dkms` package for your distribution.
-3. Verify the devices appear: `ls /sys/class/kfd/kfd/topology/nodes/`
+1. For GIM-managed GPUs, verify the module is loaded: `ls /sys/module/gim`.
+2. For amdgpu-managed GPUs, verify the module and KFD paths: `ls /sys/module/amdgpu/drivers/ /sys/class/kfd`.
+3. If the intended driver is missing, install or load it, then check the `driver-init` logs again.
 
 ### No ResourceSlices appearing
 

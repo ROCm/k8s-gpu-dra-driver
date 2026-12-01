@@ -17,8 +17,10 @@
 """Check the DeviceClasses rendered by the Helm chart."""
 
 import itertools
+import json
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -71,6 +73,26 @@ def extended_resource(document):
     return match.group(1) if match else None
 
 
+def kubelet_plugin_init_command(manifests):
+    for document in re.split(r"(?m)^---\s*$", manifests):
+        if not re.search(r"(?m)^kind: DaemonSet$", document) or "app.kubernetes.io/component: kubeletplugin" not in document:
+            continue
+        match = re.search(r"(?m)^        command: (\[.*\])$", document)
+        assert match, document
+        return json.loads(match.group(1))
+    raise AssertionError("missing kubelet plugin DaemonSet")
+
+
+def init_command_exit(command, sysroot):
+    script = command[2].replace("/sys", str(sysroot))
+    return subprocess.run(
+        ["sh", "-c", "sleep() { exit 42; }; " + script],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).returncode
+
+
 subprocess.run(["helm", "lint", str(CHART), "--namespace", "gpu-system"], check=True)
 
 for auto_partition, vfio in itertools.product((False, True), repeat=2):
@@ -109,3 +131,20 @@ for auto_partition, vfio in itertools.product((False, True), repeat=2):
 
 assert not device_classes(render(auto_partition=True, vfio=True, create=False))
 print("PASS deviceClass.create=false")
+
+init_command = kubelet_plugin_init_command(render())
+assert init_command[:2] == ["sh", "-c"]
+with tempfile.TemporaryDirectory() as sysroot:
+    (Path(sysroot) / "module/gim").mkdir(parents=True)
+    assert init_command_exit(init_command, sysroot) == 0, "GIM readiness did not release driver-init"
+with tempfile.TemporaryDirectory() as sysroot:
+    (Path(sysroot) / "class/kfd").mkdir(parents=True)
+    (Path(sysroot) / "module/amdgpu/drivers").mkdir(parents=True)
+    assert init_command_exit(init_command, sysroot) == 0, "amdgpu readiness did not release driver-init"
+for path in ("class/kfd", "module/amdgpu/drivers"):
+    with tempfile.TemporaryDirectory() as sysroot:
+        (Path(sysroot) / path).mkdir(parents=True)
+        assert init_command_exit(init_command, sysroot) == 42, f"driver-init released with only {path} ready"
+with tempfile.TemporaryDirectory() as sysroot:
+    assert init_command_exit(init_command, sysroot) == 42, "driver-init did not wait when no driver was ready"
+print("PASS kubelet plugin init accepts GIM and amdgpu readiness")
