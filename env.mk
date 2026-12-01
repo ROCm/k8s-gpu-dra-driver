@@ -17,16 +17,16 @@
 # =====================================================================
 DRIVER_NAME ?= k8s-gpu-dra-driver
 MODULE ?= github.com/ROCm/${DRIVER_NAME}
-VERSION ?= v0.1.0
+PROJECT_VERSION ?= v1.0.1
 VENDOR ?= amd.com
 APIS ?= gpu/v1alpha1
 GOLANG_VERSION ?= 1.27.3
 BUILDIMAGE_TAG ?= v1.1
-ROCM_TARBALL_URL ?= https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.0.0.tar.gz
+ROCM_TARBALL_URL ?= https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz
 DRIVER_IMAGE_REGISTRY ?= docker.io/rocm
 DRIVER_IMAGE_NAME ?= "${DRIVER_NAME}"
 DRIVER_IMAGE_PLATFORM ?= ubi-minimal-9.6
-DRIVER_IMAGE_TAG ?= "${VERSION}"
+DRIVER_IMAGE_TAG ?= "${PROJECT_VERSION}"
 DRIVER_CHART_REGISTRY ?= docker.io/rocm
 KIND_K8S_REPO ?= https://github.com/kubernetes/kubernetes.git
 KIND_K8S_TAG ?= v1.36.0

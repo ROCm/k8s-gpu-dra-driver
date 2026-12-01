@@ -84,6 +84,11 @@ The repo provides a `helm` Make target that packages the chart under
 make helm
 ```
 
+The chart `version` and `appVersion` default to `PROJECT_VERSION` (set in
+`env.sh`, currently the latest release). Override it per build with
+`make helm PROJECT_VERSION=vX.Y.Z`, or set `CHART_VERSION` to change only the chart
+version.
+
 The packaging uses the chart under `helm-chart-k8s/` as the source directory.
 The packaging uses the chart under `helm-chart-k8s/` as the source directory.
 

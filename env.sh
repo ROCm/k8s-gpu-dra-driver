@@ -20,7 +20,12 @@
 : ${MODULE:=github.com/ROCm/${DRIVER_NAME}}
 
 # Versioning / metadata
-: ${VERSION:=v0.1.0}
+# PROJECT_VERSION is the build version, matching the other ROCm operator repos.
+# It defaults the image tag (DRIVER_IMAGE_TAG), the image version label, the
+# binaries' main.version, and the Helm chart version/appVersion (CHART_VERSION).
+# Override per build: make PROJECT_VERSION=vX.Y.Z build helm
+# Keep it at the latest released version; bump it when a release is cut.
+: ${PROJECT_VERSION:=v1.0.1}
 : ${VENDOR:=amd.com}
 : ${APIS:=gpu/v1alpha1}
 
@@ -30,13 +35,13 @@
 
 # AMD SMI (theRock) — prebuilt libamd_smi is vendored under third_party/amd_smi.
 # Refresh with `make rocm-tarball-fetch` after bumping this URL (see scripts/update-amdsmi.sh).
-: ${ROCM_TARBALL_URL:=https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.0.0.tar.gz}
+: ${ROCM_TARBALL_URL:=https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz}
 
 # Container/image defaults
 : ${DRIVER_IMAGE_REGISTRY:=docker.io/rocm}
 : ${DRIVER_IMAGE_NAME:="${DRIVER_NAME}"}
 : ${DRIVER_IMAGE_PLATFORM:=ubi-minimal-9.6}
-: ${DRIVER_IMAGE_TAG:="${VERSION}"}
+: ${DRIVER_IMAGE_TAG:="${PROJECT_VERSION}"}
 
 # Helm/chart defaults
 : ${DRIVER_CHART_REGISTRY:=docker.io/rocm}
