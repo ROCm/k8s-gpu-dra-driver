@@ -1,0 +1,47 @@
+name: Build Helm Chart
+
+on:
+  workflow_call:
+    inputs:
+      image_tag:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      suffix:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+
+  build-helm:
+    name: Build Helm Chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build and rename Helm chart with final name
+        env:
+          DRA_VERSION: ${{ inputs.version }}
+          SUFFIX:      ${{ inputs.suffix }}
+          IMAGE_TAG:   ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          yq -i '.image.tag = strenv(IMAGE_TAG)' helm-charts-k8s/values.yaml
+          make helm CHART_VERSION="${DRA_VERSION}"
+          mkdir -p staging
+          mv "helm-charts-k8s/k8s-gpu-dra-driver-helm-k8s-${DRA_VERSION}.tgz" \
+             "staging/k8s-gpu-dra-driver-helm-k8s-${DRA_VERSION}-${SUFFIX}.tgz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-helm-${{ inputs.image_tag }}
+          retention-days: 1
+          path: staging/
