@@ -71,6 +71,23 @@ type CheckpointV1 struct {
 	// claims. Releasing keeps the full prepared claim available while Unprepare
 	// finishes after a crash.
 	DirectVfioBindings map[string]*DirectVfioClaim `json:"directVfioBindings,omitempty"`
+
+	// NativeVfioBindings remembers initially unbound GIM VFs until their
+	// claim has returned them to the unbound state and completed CDI cleanup.
+	NativeVfioBindings map[string]*NativeVfioClaim `json:"nativeVfioBindings,omitempty"`
+}
+
+type NativeVfioClaim struct {
+	Devices   map[string]*NativeVfioBinding `json:"devices"`
+	Releasing bool                          `json:"releasing,omitempty"`
+}
+
+type NativeVfioBinding struct {
+	PCIAddress string `json:"pciAddress"`
+	PFAddress  string `json:"pfAddress"`
+	VFIndex    int    `json:"vfIndex"`
+	VendorID   string `json:"vendorID"`
+	DeviceID   string `json:"deviceID"`
 }
 
 type DirectVfioClaim struct {

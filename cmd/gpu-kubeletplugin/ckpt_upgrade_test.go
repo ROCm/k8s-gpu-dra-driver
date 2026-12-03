@@ -35,7 +35,7 @@ func TestCheckpointPartitionFieldsOmittedWhenUnset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, field := range []string{"activeMemoryMode", "gpuComputeModes", "memoryReload", "assignedSlots", "vfioConversions", "directVfioBindings"} {
+	for _, field := range []string{"activeMemoryMode", "gpuComputeModes", "memoryReload", "assignedSlots", "vfioConversions", "directVfioBindings", "nativeVfioBindings"} {
 		var decoded map[string]interface{}
 		if err := json.Unmarshal(out, &decoded); err != nil {
 			t.Fatal(err)

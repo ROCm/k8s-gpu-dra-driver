@@ -147,6 +147,17 @@ If an existing checkpoint is unreadable at startup, the plugin fails to start
 with VFIO enabled. With VFIO disabled it starts without advertising devices or
 handling claims until the checkpoint is repaired and the plugin restarted.
 
+Initially unbound GIM VFs also checkpoint their claim-owned binding before
+Prepare binds them to `vfio-pci`. Plugin restart preserves that ownership, so
+Unprepare returns those VFs to the unbound state. VFs already bound to
+`vfio-pci` before Prepare remain bound on release. Failed rollback or release
+keeps the binding record until cleanup succeeds; a VF whose identity cannot be
+verified is withheld rather than rebound.
+
+Drain claims and finish pending VFIO cleanup before downgrading to a driver
+that does not understand native-VF checkpoint records. Older checkpoints
+remain readable by this driver.
+
 **Host prerequisites:**
 
 - **IOMMU enabled** — set `amd_iommu=on` (or `intel_iommu=on`) in kernel cmdline

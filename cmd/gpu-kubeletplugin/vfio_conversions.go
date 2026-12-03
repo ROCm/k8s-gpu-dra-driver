@@ -95,11 +95,17 @@ func (s *DeviceState) returnToOriginalDriver(info *AmdGpuVFIOInfo) error {
 // rebound successfully (or never bound). Devices whose rebind fails stay VFIO
 // with their record intact, and the failures are returned.
 func (s *DeviceState) releaseClaimVfio(claimUID string, devices []string) error {
+	if err := s.releaseNativeVfio(claimUID); err != nil {
+		return err
+	}
 	var errs []error
 	failed := make(map[string]bool)
 	visited := make(map[string]bool)
 	for _, name := range devices {
 		visited[name] = true
+		if claim := s.nativeVfioBindings[claimUID]; claim != nil && claim.Devices[name] != nil {
+			continue
+		}
 		if binding := s.directBinding(claimUID, name); binding != nil {
 			if err := s.releaseDirectBinding(name, binding); err != nil {
 				errs = append(errs, fmt.Errorf("failed to return direct VFIO sibling %s (%s): %w", name, binding.PCIAddress, err))
@@ -143,6 +149,11 @@ func (s *DeviceState) releaseClaimVfio(claimUID string, devices []string) error 
 // Prepare bound to VFIO but could not rebind.
 func (s *DeviceState) releaseStrandedVfio(claimUID string) error {
 	names := make([]string, 0, len(s.vfioConversions[claimUID]))
+	if claim := s.nativeVfioBindings[claimUID]; claim != nil {
+		for name := range claim.Devices {
+			names = append(names, name)
+		}
+	}
 	for name := range s.vfioConversions[claimUID] {
 		names = append(names, name)
 	}
@@ -158,6 +169,12 @@ func (s *DeviceState) releaseStrandedVfio(claimUID string) error {
 	klog.Infof("Returning VFIO devices %v left by a failed prepare of claim %s", names, claimUID)
 	if err := s.releaseClaimVfio(claimUID, names); err != nil {
 		return err
+	}
+	if s.nativeVfioBindings[claimUID] != nil {
+		if err := s.cdi.DeleteClaimSpecFile(claimUID); err != nil {
+			return fmt.Errorf("failed to delete CDI spec for stranded native VF claim %s: %w", claimUID, err)
+		}
+		delete(s.nativeVfioBindings, claimUID)
 	}
 	if claim := s.directVfioBindings[claimUID]; claim != nil && !claim.Releasing {
 		if err := s.cdi.DeleteClaimSpecFile(claimUID); err != nil {
