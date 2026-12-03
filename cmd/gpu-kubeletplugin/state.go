@@ -99,6 +99,7 @@ type DeviceState struct {
 	vfioManager         *VfioPciManager
 	vfioConversions     map[string]map[string]*AmdGpuInfo // claimUID -> device -> original GPU; see vfio_conversions.go
 	directVfioBindings  map[string]*DirectVfioClaim
+	nativeVfioBindings  map[string]*NativeVfioClaim
 	partitionState      *PartitionState
 	driver              *driver // back-reference for re-publishing resources
 	syntheticPartition  bool    // whether synthetic-partition mode is enabled
@@ -170,6 +171,7 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		vfioManager:         vfioMgr,
 		checkpointManager:   checkpointManager,
 		directVfioBindings:  checkpoint.V1.DirectVfioBindings,
+		nativeVfioBindings:  checkpoint.V1.NativeVfioBindings,
 		syntheticPartition:  autoPartition,
 		nodeName:            config.flags.nodeName,
 		recoveryUnavailable: recoveryUnavailable,
@@ -210,6 +212,9 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 	if err := state.recoverDirectVfioBindings(checkpoint); err != nil {
 		return nil, err
 	}
+	if err := state.recoverNativeVfioBindings(checkpoint); err != nil {
+		return nil, err
+	}
 
 	return state, nil
 }
@@ -233,6 +238,9 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		if err := s.validatePreparedDirectVfio(claimUID); err != nil {
 			return nil, err
 		}
+		if err := s.validatePreparedNativeVfio(claimUID); err != nil {
+			return nil, err
+		}
 		return preparedClaims[claimUID].GetDevices(), nil
 	}
 
@@ -240,6 +248,9 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		return nil, err
 	}
 	if err := s.validateNoOverlappingPFs(claim, preparedClaims); err != nil {
+		return nil, err
+	}
+	if err := s.validateNativeVfioOwnership(claim); err != nil {
 		return nil, err
 	}
 
@@ -512,6 +523,15 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 	}
 	preparedClaims := checkpoint.V1.PreparedClaims
 	hadDirectBinding := s.directVfioBindings[claimUID] != nil
+	nativeClaim := s.nativeVfioBindings[claimUID]
+	if nativeClaim != nil && preparedClaims[claimUID] != nil && !nativeClaim.Releasing {
+		nativeClaim.Releasing = true
+		s.saveVfioIntents(checkpoint)
+		if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+			nativeClaim.Releasing = false
+			return fmt.Errorf("unable to checkpoint native VF release intent: %w", err)
+		}
+	}
 	if claim := s.directVfioBindings[claimUID]; claim != nil && preparedClaims[claimUID] != nil && !claim.Releasing {
 		claim.Releasing = true
 		s.saveVfioIntents(checkpoint)
@@ -525,11 +545,14 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 		// A claim whose Prepare failed may still own devices it converted to
 		// VFIO but could not rebind; kubelet's Unprepare is the last chance to
 		// return them.
-		if len(s.vfioConversions[claimUID]) > 0 || s.directVfioBindings[claimUID] != nil {
+		if len(s.vfioConversions[claimUID]) > 0 || s.directVfioBindings[claimUID] != nil || nativeClaim != nil {
 			releaseErr := s.releaseStrandedVfio(claimUID)
 			s.savePartitionCheckpoint(checkpoint)
 			s.saveVfioIntents(checkpoint)
 			if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+				if nativeClaim != nil {
+					s.nativeVfioBindings[claimUID] = nativeClaim
+				}
 				return fmt.Errorf("unable to sync to checkpoint: %v", err)
 			}
 			if releaseErr != nil {
@@ -628,6 +651,7 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 	delete(preparedClaims, claimUID)
 	directClaim := s.directVfioBindings[claimUID]
 	delete(s.directVfioBindings, claimUID)
+	delete(s.nativeVfioBindings, claimUID)
 
 	// Save partition state to checkpoint if synthetic-partition mode is enabled
 	s.savePartitionCheckpoint(checkpoint)
@@ -636,6 +660,9 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
 		if directClaim != nil {
 			s.directVfioBindings[claimUID] = directClaim
+		}
+		if nativeClaim != nil {
+			s.nativeVfioBindings[claimUID] = nativeClaim
 		}
 		return fmt.Errorf("unable to sync to checkpoint: %v", err)
 	}
@@ -779,13 +806,16 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 			if err := s.recordDirectVfioBinding(claimUID, result.Device, allocDev.Vfio); err != nil {
 				return nil, fmt.Errorf("cannot record direct VFIO binding for %s: %w", result.Device, err)
 			}
+			if err := s.recordNativeVfioBinding(claimUID, result.Device, allocDev.Vfio); err != nil {
+				return nil, fmt.Errorf("cannot record native VF binding for %s: %w", result.Device, err)
+			}
 		}
 	}
 
 	// Persist VFIO binding intent before the first hardware bind. If the process
 	// stops after Configure, startup recovery can still identify the original
 	// allocated device and return it to the claim.
-	if checkpoint != nil && (len(s.vfioConversions[claimUID]) != 0 || s.directVfioBindings[claimUID] != nil) {
+	if checkpoint != nil && (len(s.vfioConversions[claimUID]) != 0 || s.directVfioBindings[claimUID] != nil || s.nativeVfioBindings[claimUID] != nil) {
 		s.saveVfioIntents(checkpoint)
 		if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
 			return nil, fmt.Errorf("unable to checkpoint VFIO binding intent: %w", err)
@@ -885,6 +915,30 @@ func preparedDeviceNames(devices PreparedDevices) []string {
 // not complete. A direct sibling is forgotten only after its original driver
 // and CDI cleanup have both succeeded.
 func (s *DeviceState) persistVfioIntentsAfterFailure(checkpoint *Checkpoint, claimUID string) {
+	nativeClaim := s.nativeVfioBindings[claimUID]
+	if nativeClaim != nil {
+		restored := true
+		for name, binding := range nativeClaim.Devices {
+			dev := s.allocatable[name]
+			if dev == nil || dev.Vfio == nil || !dev.Vfio.IsVF || dev.Vfio.PCIAddress != binding.PCIAddress {
+				restored = false
+				break
+			}
+			current, err := amdgpu.GetPCIDriver(binding.PCIAddress)
+			if err != nil || current != "" || validateNativeVfioBinding(name, binding) != nil ||
+				clearDriverOverride(binding.PCIAddress) != nil {
+				restored = false
+				break
+			}
+		}
+		if restored {
+			if err := s.cdi.DeleteClaimSpecFile(claimUID); err != nil {
+				klog.Warningf("failed to delete CDI spec after failed native VF Prepare of claim %s: %v", claimUID, err)
+			} else {
+				delete(s.nativeVfioBindings, claimUID)
+			}
+		}
+	}
 	hadDirectIntent := checkpoint.V1.DirectVfioBindings[claimUID] != nil
 	if claim := s.directVfioBindings[claimUID]; claim != nil && !claim.Releasing {
 		restored := true
@@ -904,13 +958,16 @@ func (s *DeviceState) persistVfioIntentsAfterFailure(checkpoint *Checkpoint, cla
 		}
 	}
 	if len(s.vfioConversions[claimUID]) == 0 && len(checkpoint.V1.VfioConversions[claimUID]) == 0 &&
-		s.directVfioBindings[claimUID] == nil && !hadDirectIntent {
+		s.directVfioBindings[claimUID] == nil && !hadDirectIntent && nativeClaim == nil && checkpoint.V1.NativeVfioBindings[claimUID] == nil {
 		return
 	}
 	delete(checkpoint.V1.PreparedClaims, claimUID)
 	s.savePartitionCheckpoint(checkpoint)
 	s.saveVfioIntents(checkpoint)
 	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+		if nativeClaim != nil {
+			s.nativeVfioBindings[claimUID] = nativeClaim
+		}
 		klog.Warningf("failed to checkpoint VFIO intents after failed prepare of claim %s: %v", claimUID, err)
 	}
 }

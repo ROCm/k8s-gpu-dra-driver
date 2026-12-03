@@ -113,6 +113,10 @@ func (s *DeviceState) saveDirectVfioBindings(checkpoint *Checkpoint) {
 func (s *DeviceState) saveVfioIntents(checkpoint *Checkpoint) {
 	s.saveVfioConversions(checkpoint)
 	s.saveDirectVfioBindings(checkpoint)
+	checkpoint.V1.NativeVfioBindings = nil
+	if len(s.nativeVfioBindings) != 0 {
+		checkpoint.V1.NativeVfioBindings = s.nativeVfioBindings
+	}
 }
 
 func (s *DeviceState) directBinding(claimUID, name string) *DirectVfioBinding {
