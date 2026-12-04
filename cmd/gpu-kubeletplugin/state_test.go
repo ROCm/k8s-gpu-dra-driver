@@ -707,6 +707,8 @@ func setupConvertibleGPU(t *testing.T, iommuFDEnabled bool, nodes ...string) (*D
 	createDriverDir(t, root, "amdgpu")
 	createDriverDir(t, root, "vfio-pci")
 	devDir := filepath.Join(root, "sys/bus/pci/devices", addr)
+	require.NoError(t, os.WriteFile(filepath.Join(devDir, "vendor"), []byte("0x1002"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(devDir, "device"), []byte("0x74a1"), 0644))
 	require.NoError(t, os.Symlink("../../../kernel/iommu_groups/42", filepath.Join(devDir, "iommu_group")))
 	require.NoError(t, os.MkdirAll(filepath.Join(devDir, "vfio-dev/vfio5"), 0755))
 	for _, n := range nodes {
@@ -714,7 +716,7 @@ func setupConvertibleGPU(t *testing.T, iommuFDEnabled bool, nodes ...string) (*D
 	}
 	state := &DeviceState{
 		allocatable: AllocatableDevices{
-			"gpu-0-128": {AmdGpu: &AmdGpuInfo{PCIAddress: addr, cardIndex: 0, renderIndex: 128}},
+			"gpu-0-128": {AmdGpu: &AmdGpuInfo{PCIAddress: addr, DeviceID: "0x74a1", cardIndex: 0, renderIndex: 128}},
 		},
 		vfioManager: &VfioPciManager{iommuFDEnabled: iommuFDEnabled},
 	}
@@ -891,7 +893,13 @@ func TestPrepareUnprepare_VfioLifecycle(t *testing.T) {
 	require.NoError(t, state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp))
 	assert.Contains(t, cp.V1.PreparedClaims, "claim-uid")
 
-	// A repeated Prepare is served from the checkpoint.
+	// Simulate the new boot's cdev name while retaining the original checkpoint.
+	const pci = "0000:0d:00.0"
+	setPCIDriver(t, root, pci, consts.VFIODriverName)
+	cdevDir := filepath.Join(root, "sys/bus/pci/devices", pci, "vfio-dev")
+	require.NoError(t, os.Rename(filepath.Join(cdevDir, "vfio5"), filepath.Join(cdevDir, "vfio6")))
+	createDevNode(t, root, "dev/vfio/devices/vfio6")
+	require.NoError(t, os.Remove(filepath.Join(cdiRoot, files[0])))
 	again, err := state.Prepare(claim)
 	require.NoError(t, err)
 	require.Len(t, again, 1)
@@ -899,6 +907,9 @@ func TestPrepareUnprepare_VfioLifecycle(t *testing.T) {
 	assert.Equal(t, devices[0].PoolName, again[0].PoolName)
 	assert.Equal(t, devices[0].RequestNames, again[0].RequestNames)
 	assert.Equal(t, devices[0].CdiDeviceIds, again[0].CdiDeviceIds)
+	spec, err = cdiapi.ReadSpec(filepath.Join(cdiRoot, files[0]), 0)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(root, "dev/vfio/devices/vfio6"), spec.Devices[0].ContainerEdits.DeviceNodes[0].HostPath)
 
 	require.NoError(t, state.Unprepare("claim-uid"))
 	assert.Empty(t, claimSpecFiles(t, cdiRoot))

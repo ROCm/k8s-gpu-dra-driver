@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	cdispec "tags.cncf.io/container-device-interface/specs-go"
 	"testing"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
@@ -234,6 +235,67 @@ func TestPrepareUnprepare_DirectVFIOSibling(t *testing.T) {
 	assert.Equal(t, pci, string(rebound), "release must rebind the GPU to amdgpu")
 	assert.Contains(t, state.allocatable, "gpu-0-128")
 	assert.Contains(t, state.allocatable, vfioSiblingName(0))
+}
+
+func TestRestoreClaimCDI_MultiplePFsAndMixed(t *testing.T) {
+	setVFIOPassthrough(t, true)
+	state, root, cdiRoot := newDualEntryState(t, 2)
+	names := []string{vfioSiblingName(0), vfioSiblingName(1)}
+	for i, name := range names {
+		pci := gpuPCI(i)
+		dir := filepath.Join(root, "sys/bus/pci/devices", pci)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "vendor"), []byte(consts.AMDVendorID), 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "device"), []byte("0x74a1"), 0644))
+		addTestGroupMember(t, root, fmt.Sprint(42+i), pci)
+		state.allocatable[name].Vfio.DeviceID = "0x74a1"
+	}
+	// Exercise a driver-owned sibling and an operator-prebound PF together.
+	setPCIDriver(t, root, gpuPCI(1), consts.VFIODriverName)
+	state.allocatable[names[1]].Vfio.preConfigureDriver = consts.VFIODriverName
+	claim := directClaim("claim", names[0])
+	extra := claim.Status.Allocation.Devices.Results[0]
+	extra.Device, extra.Request = names[1], "second"
+	claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, extra)
+	first, err := state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, first, 2)
+	setPCIDriver(t, root, gpuPCI(0), consts.VFIODriverName)
+	specPath := filepath.Join(cdiRoot, claimSpecFiles(t, cdiRoot)[0])
+	require.NoError(t, os.Remove(specPath))
+	second, err := state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, second, 2)
+	for i := range first {
+		assert.Equal(t, first[i].CdiDeviceIds, second[i].CdiDeviceIds)
+	}
+
+	cp := readCheckpoint(t, state)
+	compute := &PreparedDevice{}
+	compute.DeviceName = "gpu-2-130"
+	compute.ContainerEdits = &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"TEST_COMPUTE=1"}}}
+	cp.V1.PreparedClaims["claim"] = append(cp.V1.PreparedClaims["claim"], compute)
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+	require.NoError(t, state.cdi.CreateClaimSpecFile("claim", cp.V1.PreparedClaims["claim"]))
+	_, err = state.Prepare(claim)
+	require.NoError(t, err)
+
+	moveTestIOMMUGroup(t, root, gpuPCI(1), "44")
+	createDevNode(t, root, "dev/vfio/44")
+	original, err := os.ReadFile(specPath)
+	require.NoError(t, err)
+	_, err = state.Prepare(claim)
+	require.ErrorContains(t, err, "reconstruction is unsupported")
+	current, err := os.ReadFile(specPath)
+	require.NoError(t, err)
+	assert.Equal(t, original, current)
+	require.NoError(t, os.Remove(specPath))
+	_, err = state.Prepare(claim)
+	require.ErrorContains(t, err, "cannot recover mixed")
+	require.NoFileExists(t, specPath)
+	require.NoError(t, state.Unprepare("claim"))
+	rebound, err := os.ReadFile(filepath.Join(root, "sys/bus/pci/drivers/amdgpu/bind"))
+	require.NoError(t, err)
+	assert.Equal(t, gpuPCI(0), string(rebound))
 }
 
 func TestDirectVFIOSibling_RestartAndRelease(t *testing.T) {
