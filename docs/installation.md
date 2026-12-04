@@ -230,6 +230,12 @@ ResourceSlice with `type = vfio`.
 The legacy group node grants access to every function in the IOMMU group,
 while an IOMMUFD cdev is scoped to the single allocated device.
 
+When kubelet prepares an existing VFIO claim again after a node reboot, the
+driver can regenerate its CDI spec once the same PCI function is discoverable
+and bound to `vfio-pci`. For legacy VFIO recovery the function must be the only
+member of its current IOMMU group. Use separate claims for AMD compute and VFIO
+devices when VFIO CDI recovery is needed.
+
 **Dual-entry advertising:**
 
 When `VFIOPassthrough` is enabled, each compute GPU that is not an SR-IOV

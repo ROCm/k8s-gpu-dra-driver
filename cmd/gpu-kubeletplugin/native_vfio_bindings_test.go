@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
+	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 )
 
 const nativeVF = "0000:0a:00.1"
@@ -66,7 +68,7 @@ func newNativeVFState(t *testing.T, prebound bool) (*DeviceState, *Config, strin
 	require.NoError(t, os.Symlink("../"+nativeVF, filepath.Join(pf, "virtfn0")))
 	require.NoError(t, os.Symlink("../"+nativePF, filepath.Join(vf, "physfn")))
 	require.NoError(t, os.Symlink("../../../kernel/iommu_groups/42", filepath.Join(vf, "iommu_group")))
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "sys/kernel/iommu_groups/42"), 0755))
+	addTestGroupMember(t, root, "42", nativeVF)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "sys/module/vfio_pci"), 0755))
 	createDevNode(t, root, "dev/vfio/42")
 	createDevNode(t, root, "dev/vfio/vfio")
@@ -75,6 +77,86 @@ func newNativeVFState(t *testing.T, prebound bool) (*DeviceState, *Config, strin
 	require.NoError(t, err)
 	require.Contains(t, state.allocatable, "gpu-vfio-0000-0a-00-1")
 	return state, config, root
+}
+
+func addTestGroupMember(t *testing.T, root, group, pci string) {
+	t.Helper()
+	dir := filepath.Join(root, "sys/kernel/iommu_groups", group, "devices")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.Symlink(filepath.Join(root, "sys/bus/pci/devices", pci), filepath.Join(dir, pci)))
+}
+
+func moveTestIOMMUGroup(t *testing.T, root, pci, group string) {
+	t.Helper()
+	link := filepath.Join(root, "sys/bus/pci/devices", pci, "iommu_group")
+	require.NoError(t, os.Remove(link))
+	require.NoError(t, os.Symlink("../../../kernel/iommu_groups/"+group, link))
+	addTestGroupMember(t, root, group, pci)
+}
+
+func TestNativeVF_RestoreClaimCDI(t *testing.T) {
+	for _, prebound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prebound=%v", prebound), func(t *testing.T) {
+			state, config, root := newNativeVFState(t, prebound)
+			claim := directClaim("claim", directVFIOName(nativeVF))
+			first, err := state.Prepare(claim)
+			require.NoError(t, err)
+			if !prebound {
+				markNativeVFBound(t, root)
+			}
+			specPath := filepath.Join(config.flags.cdiRoot, cdiapi.GenerateTransientSpecName(cdiVendor, cdiClass, "claim")+".yaml")
+			if !prebound {
+				require.NoError(t, os.Remove(specPath))
+			}
+			before := readCheckpoint(t, state)
+			moveTestIOMMUGroup(t, root, nativeVF, "43")
+			other := "0000:0a:00.2"
+			require.NoError(t, os.Remove(filepath.Join(root, "sys/kernel/iommu_groups/42/devices", nativeVF)))
+			addTestGroupMember(t, root, "42", other)
+			restarted, err := NewDeviceState(config)
+			require.NoError(t, err)
+			got, err := restarted.Prepare(claim)
+			require.ErrorContains(t, err, "dev/vfio/43")
+			require.Nil(t, got)
+
+			createDevNode(t, root, "dev/vfio/43")
+			addTestGroupMember(t, root, "43", other)
+			got, err = restarted.Prepare(claim)
+			require.ErrorContains(t, err, "not the sole member")
+			require.Nil(t, got)
+			require.NoError(t, os.Remove(filepath.Join(root, "sys/kernel/iommu_groups/43/devices", other)))
+			blockedDir := config.flags.cdiRoot + ".blocked"
+			require.NoError(t, os.Rename(config.flags.cdiRoot, blockedDir))
+			require.NoError(t, os.WriteFile(config.flags.cdiRoot, nil, 0600))
+			got, err = restarted.Prepare(claim)
+			require.ErrorContains(t, err, "failed to create Spec")
+			require.Nil(t, got)
+			require.NoError(t, os.Remove(config.flags.cdiRoot))
+			require.NoError(t, os.Rename(blockedDir, config.flags.cdiRoot))
+			require.Equal(t, before, readCheckpoint(t, restarted))
+
+			got, err = restarted.Prepare(claim)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, first[0].CdiDeviceIds, got[0].CdiDeviceIds)
+			spec, err := cdiapi.ReadSpec(specPath, 0)
+			require.NoError(t, err)
+			require.Len(t, spec.Devices, 1)
+			require.Len(t, spec.Devices[0].ContainerEdits.DeviceNodes, 2)
+			require.Equal(t, filepath.Join(root, "dev/vfio/43"), spec.Devices[0].ContainerEdits.DeviceNodes[0].HostPath)
+			require.Equal(t, before, readCheckpoint(t, restarted))
+			require.NoError(t, restarted.Unprepare("claim"))
+			require.NoFileExists(t, specPath)
+			require.NotContains(t, readCheckpoint(t, restarted).V1.PreparedClaims, "claim")
+			unbind, err := os.ReadFile(filepath.Join(root, "sys/bus/pci/drivers/vfio-pci/unbind"))
+			require.NoError(t, err)
+			if prebound {
+				require.Empty(t, unbind)
+			} else {
+				require.Equal(t, nativeVF, string(unbind))
+			}
+		})
+	}
 }
 
 func TestNativeVF_RestartAndRelease(t *testing.T) {

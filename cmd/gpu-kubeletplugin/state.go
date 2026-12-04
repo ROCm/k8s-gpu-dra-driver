@@ -241,6 +241,9 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		if err := s.validatePreparedNativeVfio(claimUID); err != nil {
 			return nil, err
 		}
+		if err := s.restorePreparedVFIOCDI(claim, checkpoint.V1); err != nil {
+			return nil, fmt.Errorf("restore CDI for prepared claim %s: %w", claimUID, err)
+		}
 		return preparedClaims[claimUID].GetDevices(), nil
 	}
 
