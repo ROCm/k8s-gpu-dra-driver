@@ -66,6 +66,38 @@ type CheckpointV1 struct {
 	// rebound to its original driver, so a restart can still return devices
 	// for prepared claims and finish rebinds left by a failed Prepare.
 	VfioConversions map[string]map[string]*VfioConversionRecord `json:"vfioConversions,omitempty"`
+
+	// DirectVfioBindings records PFs rebound for direct type=vfio sibling
+	// claims. Releasing keeps the full prepared claim available while Unprepare
+	// finishes after a crash.
+	DirectVfioBindings map[string]*DirectVfioClaim `json:"directVfioBindings,omitempty"`
+
+	// NativeVfioBindings remembers initially unbound GIM VFs until their
+	// claim has returned them to the unbound state and completed CDI cleanup.
+	NativeVfioBindings map[string]*NativeVfioClaim `json:"nativeVfioBindings,omitempty"`
+}
+
+type NativeVfioClaim struct {
+	Devices   map[string]*NativeVfioBinding `json:"devices"`
+	Releasing bool                          `json:"releasing,omitempty"`
+}
+
+type NativeVfioBinding struct {
+	PCIAddress string `json:"pciAddress"`
+	PFAddress  string `json:"pfAddress"`
+	VFIndex    int    `json:"vfIndex"`
+	VendorID   string `json:"vendorID"`
+	DeviceID   string `json:"deviceID"`
+}
+
+type DirectVfioClaim struct {
+	Devices   map[string]*DirectVfioBinding `json:"devices"`
+	Releasing bool                          `json:"releasing,omitempty"`
+}
+
+type DirectVfioBinding struct {
+	PCIAddress     string `json:"pciAddress"`
+	OriginalDriver string `json:"originalDriver"`
 }
 
 // VfioConversionRecord is the persisted form of one GPU->VFIO conversion: the

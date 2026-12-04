@@ -33,14 +33,14 @@ kubectl describe pod <name>
 
 ### Driver pod stuck in Init state
 
-**Symptom:** Pod shows `Init:0/1` and the init container keeps restarting.
+**Symptom:** Pod remains at `Init:0/1` while the `driver-init` container waits.
 
-**Cause:** The `amdgpu` kernel module is not loaded on the node. The init container waits for `/sys/class/kfd` and `/sys/module/amdgpu/drivers/` to appear before allowing the driver to start.
+**Cause:** Neither supported GPU driver path is ready on the node. The init container allows startup when `/sys/module/gim` exists, or when both `/sys/class/kfd` and `/sys/module/amdgpu/drivers/` exist.
 
 **Resolution:**
-1. Check if the kernel driver is loaded: `lsmod | grep amdgpu`
-2. If missing, install the ROCm or `amdgpu-dkms` package for your distribution.
-3. Verify the devices appear: `ls /sys/class/kfd/kfd/topology/nodes/`
+1. For GIM-managed GPUs, verify the module is loaded: `ls /sys/module/gim`.
+2. For amdgpu-managed GPUs, verify the module and KFD paths: `ls /sys/module/amdgpu/drivers/ /sys/class/kfd`.
+3. If the intended driver is missing, install or load it, then check the `driver-init` logs again.
 
 ### No ResourceSlices appearing
 
@@ -181,6 +181,45 @@ lsmod | grep vfio_pci
 If not loaded: `modprobe vfio_pci`. The driver logs a warning at startup but
 continues without it — pre-bound devices still work, but on-demand binding
 will fail.
+
+### PF has no `type=vfio` entry
+
+**Symptom:** A GPU appears as `type=amdgpu` but has no `type=vfio` entry, or a
+PF bound to `vfio-pci` is missing from the ResourceSlice. The plugin log has
+`Not advertising <bdf> for VFIO passthrough: N active SR-IOV VFs` or
+`Skipping PF <bdf> for VFIO passthrough: N active SR-IOV VFs`.
+
+**Cause:** The PF has SR-IOV VFs enabled (`sriov_numvfs` > 0). A partitioned PF
+cannot be passed through, so the driver does not advertise it for VFIO.
+
+**Resolution:** Allocate the VFs instead, or remove them and restart the plugin
+so discovery runs again:
+
+```bash
+cat /sys/bus/pci/devices/<bdf>/sriov_numvfs
+echo 0 > /sys/bus/pci/devices/<bdf>/sriov_numvfs
+```
+
+If a claim for such a PF was already scheduled, Prepare fails with
+`cannot passthrough PF <bdf>: N active VFs must be removed first`.
+
+### GPU unavailable after VFIO allocation
+
+**Symptom:** A claim for a compute GPU (`type=amdgpu`) stays Pending even
+though the GPU is listed in the ResourceSlice, while the VFIO entry of the same
+physical GPU (or vice versa) is allocated.
+
+**Cause:** This is expected behavior. Dual-entry advertising creates both a
+compute and a VFIO entry for each GPU that is not an SR-IOV VF. Both entries
+consume the same capacity-1 `fn-<pci-addr>` counter, so the scheduler never
+allocates the same physical GPU for compute and passthrough at once.
+
+**Resolution:** The other entry becomes allocatable again when the claim is
+released. No action is needed. To see which counter the entries share:
+
+```bash
+kubectl get resourceslices -o json | jq '.items[].spec.devices[]? | {name, consumesCounters}'
+```
 
 ### Device stuck on vfio-pci after VM deletion
 
