@@ -129,7 +129,9 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	d.helper = helper
 	d.publish = helper.PublishResources
 	// Store helper reference in state for re-publishing from Prepare/Unprepare
+	d.state.Lock()
 	d.state.driver = d
+	d.state.Unlock()
 
 	d.healthcheck, err = startHealthcheck(ctx, config)
 	if err != nil {

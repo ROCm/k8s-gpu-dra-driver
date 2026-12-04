@@ -65,23 +65,8 @@ func (s *DeviceState) restorePreparedVFIOCDI(claim *resourceapi.ResourceClaim, c
 			return fmt.Errorf("prepared VFIO device %s is unavailable", name)
 		}
 		info := *live.Vfio
-		switch {
-		case native != nil:
-			if info.PCIAddress != native.PCIAddress || !info.IsVF {
-				return fmt.Errorf("native VF identity changed for %s", name)
-			}
-		case direct != nil:
-			if info.PCIAddress != direct.PCIAddress || info.IsVF {
-				return fmt.Errorf("direct PF identity changed for %s", name)
-			}
-		case conversion != nil:
-			if info.PCIAddress != conversion.PCIAddress || info.IsVF != conversion.IsVF || info.DeviceID != conversion.DeviceID {
-				return fmt.Errorf("VFIO conversion identity changed for %s", name)
-			}
-		default:
-			if name != directVFIOName(info.PCIAddress) {
-				return fmt.Errorf("invalid pre-bound VFIO identity for %s", name)
-			}
+		if err := validatePreparedVFIOIdentity(name, &info, direct, native, conversion); err != nil {
+			return err
 		}
 		edits, err := liveVFIOCDIEdits(&info, iommuFD)
 		if err != nil {
@@ -166,19 +151,9 @@ func liveVFIOCDIEdits(info *AmdGpuVFIOInfo, iommuFD bool) (*cdiapi.ContainerEdit
 			return nil, err
 		}
 	} else {
-		info.IOMMUGroup, err = amdgpu.GetIOMMUGroup(pci)
+		info.IOMMUGroup, err = isolatedVFIOGroup(pci)
 		if err != nil {
 			return nil, err
-		}
-		if _, err := strconv.ParseUint(info.IOMMUGroup, 10, 64); err != nil {
-			return nil, fmt.Errorf("invalid IOMMU group %q for %s", info.IOMMUGroup, pci)
-		}
-		members, err := os.ReadDir(filepath.Join(amdgpu.KernelIOMMUGroupPath, info.IOMMUGroup, "devices"))
-		if err != nil {
-			return nil, err
-		}
-		if len(members) != 1 || members[0].Name() != pci {
-			return nil, fmt.Errorf("%s is not the sole member of IOMMU group %s", pci, info.IOMMUGroup)
 		}
 	}
 	edits, err := GetVfioDeviceCDIEdits(info, iommuFD)
@@ -217,6 +192,46 @@ func (cdi *CDIHandler) validateMixedClaimSpec(uid string, prepared PreparedDevic
 		}
 		if fresh := vfio[name]; fresh != nil && !reflect.DeepEqual(entry.ContainerEdits, *fresh.ContainerEdits.ContainerEdits) {
 			return fmt.Errorf("mixed compute/VFIO claim CDI edits changed for %s; reconstruction is unsupported", name)
+		}
+	}
+	return nil
+}
+
+func isolatedVFIOGroup(pci string) (string, error) {
+	group, err := amdgpu.GetIOMMUGroup(pci)
+	if err != nil {
+		return "", err
+	}
+	if _, err := strconv.ParseUint(group, 10, 64); err != nil {
+		return "", fmt.Errorf("invalid IOMMU group %q for %s", group, pci)
+	}
+	members, err := os.ReadDir(filepath.Join(amdgpu.KernelIOMMUGroupPath, group, "devices"))
+	if err != nil {
+		return "", err
+	}
+	if len(members) != 1 || members[0].Name() != pci {
+		return "", fmt.Errorf("%s is not the sole member of IOMMU group %s", pci, group)
+	}
+	return group, nil
+}
+
+func validatePreparedVFIOIdentity(name string, info *AmdGpuVFIOInfo, direct *DirectVfioBinding, native *NativeVfioBinding, conversion *VfioConversionRecord) error {
+	switch {
+	case native != nil:
+		if info.PCIAddress != native.PCIAddress || !info.IsVF {
+			return fmt.Errorf("native VF identity changed for %s", name)
+		}
+	case direct != nil:
+		if info.PCIAddress != direct.PCIAddress || info.IsVF {
+			return fmt.Errorf("direct PF identity changed for %s", name)
+		}
+	case conversion != nil:
+		if info.PCIAddress != conversion.PCIAddress || info.IsVF != conversion.IsVF || info.DeviceID != conversion.DeviceID {
+			return fmt.Errorf("VFIO conversion identity changed for %s", name)
+		}
+	default:
+		if name != directVFIOName(info.PCIAddress) {
+			return fmt.Errorf("invalid pre-bound VFIO identity for %s", name)
 		}
 	}
 	return nil

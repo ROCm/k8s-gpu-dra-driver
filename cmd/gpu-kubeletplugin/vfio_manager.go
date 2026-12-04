@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
@@ -52,7 +53,9 @@ func (m *gpuLockMap) Get(pciAddr string) *sync.Mutex {
 
 // VfioPciManager handles binding and unbinding of AMD GPUs to/from vfio-pci.
 type VfioPciManager struct {
-	iommuFDEnabled bool
+	iommuFDEnabled  bool
+	loadVFIO        func(context.Context) error
+	writeNativeBind func(string) error
 }
 
 // NewVfioPciManager creates a new VfioPciManager, verifying that IOMMU is

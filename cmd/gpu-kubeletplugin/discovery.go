@@ -485,39 +485,12 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool, reservedBDFs ...
 				vfs := vfMap[k]
 				sort.Slice(vfs, func(i, j int) bool { return vfs[i].PCIAddress < vfs[j].PCIAddress })
 				for _, vf := range vfs {
-					topo, err := getPcieInfo(vf.PCIAddress)
-					if err != nil {
-						klog.Warning(err.Error())
+					cap, ok := pfCapCache[vf.ParentPCIAddress]
+					if !ok {
+						cap = amdgpu.ReadPFCapacity(vf.ParentPCIAddress)
+						pfCapCache[vf.ParentPCIAddress] = cap
 					}
-					currentDriver, _ := amdgpu.GetPCIDriver(vf.PCIAddress)
-					var memPerVF uint64
-					var cuPerVF, simdPerVF int
-					if vf.NumVFs > 0 {
-						cap, ok := pfCapCache[vf.ParentPCIAddress]
-						if !ok {
-							cap = amdgpu.ReadPFCapacity(vf.ParentPCIAddress)
-							pfCapCache[vf.ParentPCIAddress] = cap
-						}
-						memPerVF = cap.MemoryBytes / uint64(vf.NumVFs)
-						cuPerVF = cap.ComputeUnits / vf.NumVFs
-						simdPerVF = cap.SimdUnits / vf.NumVFs
-					}
-					device := &AmdGpuVFIOInfo{
-						PCIAddress:         vf.PCIAddress,
-						DeviceID:           vf.DeviceID,
-						VendorID:           vf.VendorID,
-						IOMMUGroup:         vf.IOMMUGroup,
-						ProductName:        vf.ProductName,
-						NumaNode:           vf.NumaNode,
-						IsVF:               true,
-						pciBusIDAttr:       topo.pciBusID,
-						pcieRootAttr:       topo.pcieRoot,
-						numaNodeAttr:       topo.numaNode,
-						preConfigureDriver: currentDriver,
-						MemoryBytes:        memPerVF,
-						ComputeUnits:       cuPerVF,
-						SimdUnits:          simdPerVF,
-					}
+					device := newGIMVFIODevice(vf, cap)
 					alldevices[device.CanonicalName()] = &AllocatableDevice{Vfio: device}
 					klog.Infof("Found VFIO VF device: %s (PCI: %s, PF: %s, IOMMU: %s)", device.CanonicalName(), vf.PCIAddress, vf.ParentPCIAddress, vf.IOMMUGroup)
 					vfioCount++
@@ -537,4 +510,24 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool, reservedBDFs ...
 		klog.Infof("Discovered %d AMD GPU devices", len(alldevices))
 	}
 	return alldevices, gpuPCIAddresses, partitionableGPUs, nil
+}
+
+func newGIMVFIODevice(vf amdgpu.VFInfo, capacity amdgpu.PFCapacity) *AmdGpuVFIOInfo {
+	topo, err := getPcieInfo(vf.PCIAddress)
+	if err != nil {
+		klog.Warning(err.Error())
+	}
+	currentDriver, _ := amdgpu.GetPCIDriver(vf.PCIAddress)
+	device := &AmdGpuVFIOInfo{
+		PCIAddress: vf.PCIAddress, DeviceID: vf.DeviceID, VendorID: vf.VendorID,
+		IOMMUGroup: vf.IOMMUGroup, ProductName: vf.ProductName, NumaNode: vf.NumaNode,
+		IsVF: true, pciBusIDAttr: topo.pciBusID, pcieRootAttr: topo.pcieRoot,
+		numaNodeAttr: topo.numaNode, preConfigureDriver: currentDriver,
+	}
+	if vf.NumVFs > 0 {
+		device.MemoryBytes = capacity.MemoryBytes / uint64(vf.NumVFs)
+		device.ComputeUnits = capacity.ComputeUnits / vf.NumVFs
+		device.SimdUnits = capacity.SimdUnits / vf.NumVFs
+	}
+	return device
 }

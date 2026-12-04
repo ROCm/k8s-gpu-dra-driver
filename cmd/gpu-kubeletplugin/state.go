@@ -238,11 +238,8 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		if err := s.validatePreparedDirectVfio(claimUID); err != nil {
 			return nil, err
 		}
-		if err := s.validatePreparedNativeVfio(claimUID); err != nil {
+		if err := s.recoverPreparedClaimCDI(claim, checkpoint.V1); err != nil {
 			return nil, err
-		}
-		if err := s.restorePreparedVFIOCDI(claim, checkpoint.V1); err != nil {
-			return nil, fmt.Errorf("restore CDI for prepared claim %s: %w", claimUID, err)
 		}
 		return preparedClaims[claimUID].GetDevices(), nil
 	}
@@ -856,7 +853,13 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 				// Record before applying: a failed Configure may have
 				// partially bound the device, so rollback must visit it.
 				configuredVfio = append(configuredVfio, result.Device)
-				edits, err := s.applyVFIOConfig(result, castConfig)
+				var bind func() error
+				if owner := s.nativeVfioBindings[claimUID]; owner != nil && owner.Devices[result.Device] != nil {
+					bind = func() error {
+						return s.vfioManager.bindOwnedNativeVF(result.Device, owner.Devices[result.Device], false)
+					}
+				}
+				edits, err := s.applyVFIOConfigWithBind(result, castConfig, bind)
 				if err != nil {
 					return nil, fmt.Errorf("error applying VFIO config for %s: %w", result.Device, err)
 				}
@@ -929,7 +932,7 @@ func (s *DeviceState) persistVfioIntentsAfterFailure(checkpoint *Checkpoint, cla
 			}
 			current, err := amdgpu.GetPCIDriver(binding.PCIAddress)
 			if err != nil || current != "" || validateNativeVfioBinding(name, binding) != nil ||
-				clearDriverOverride(binding.PCIAddress) != nil {
+				clearOwnedVFIOOverride(binding.PCIAddress) != nil {
 				restored = false
 				break
 			}
@@ -1267,6 +1270,10 @@ func GetOpaqueDeviceConfigs(
 
 // applyVFIOConfig configures a VFIO passthrough device and returns CDI edits.
 func (s *DeviceState) applyVFIOConfig(result *resourceapi.DeviceRequestAllocationResult, config *configapi.VfioDeviceConfig) (*cdiapi.ContainerEdits, error) {
+	return s.applyVFIOConfigWithBind(result, config, nil)
+}
+
+func (s *DeviceState) applyVFIOConfigWithBind(result *resourceapi.DeviceRequestAllocationResult, config *configapi.VfioDeviceConfig, bind func() error) (*cdiapi.ContainerEdits, error) {
 	device, exists := s.allocatable[result.Device]
 	if !exists || device.Vfio == nil {
 		return nil, fmt.Errorf("device %s is not a VFIO device", result.Device)
@@ -1275,7 +1282,19 @@ func (s *DeviceState) applyVFIOConfig(result *resourceapi.DeviceRequestAllocatio
 	if s.vfioManager == nil {
 		return nil, fmt.Errorf("VFIO manager not available for device %s", result.Device)
 	}
-	if err := s.vfioManager.Configure(device.Vfio); err != nil {
+	if bind == nil {
+		bind = func() error { return s.vfioManager.Configure(device.Vfio) }
+	} else {
+		nativeBind := bind
+		bind = func() error {
+			if err := nativeBind(); err != nil {
+				return err
+			}
+			s.vfioManager.recordIommuFDCdev(device.Vfio)
+			return nil
+		}
+	}
+	if err := bind(); err != nil {
 		return nil, fmt.Errorf("error configuring VFIO device %s: %w", result.Device, err)
 	}
 
