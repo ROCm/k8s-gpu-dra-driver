@@ -89,6 +89,13 @@ func (s *DeviceState) recordNativeVfioBinding(claimUID, name string, info *AmdGp
 	if err != nil || current != "" {
 		return fmt.Errorf("native VF %s is no longer unbound (driver %q): %v", info.PCIAddress, current, err)
 	}
+	override, err := nativeVFOverride(info.PCIAddress)
+	if err != nil {
+		return err
+	}
+	if override != "" {
+		return fmt.Errorf("native VF %s has an existing driver override", info.PCIAddress)
+	}
 	binding, err := nativeVfioIdentity(info.PCIAddress)
 	if err != nil {
 		return err
@@ -168,21 +175,7 @@ func (s *DeviceState) releaseNativeVfio(claimUID string) error {
 	}
 	var errs []error
 	for name, binding := range claim.Devices {
-		err := validateNativeVfioBinding(name, binding)
-		if err == nil {
-			current, readErr := amdgpu.GetPCIDriver(binding.PCIAddress)
-			if readErr != nil {
-				err = readErr
-			} else if current != "" && current != consts.VFIODriverName {
-				err = fmt.Errorf("native VF %s is bound to unexpected driver %q", binding.PCIAddress, current)
-			} else {
-				err = s.returnToOriginalDriver(&AmdGpuVFIOInfo{PCIAddress: binding.PCIAddress, IsVF: true})
-			}
-		}
-		if err == nil {
-			// Retry override cleanup even if a crash already left the VF unbound.
-			err = clearDriverOverride(binding.PCIAddress)
-		}
+		err := s.releaseOwnedNativeVF(name, binding)
 		if err == nil {
 			if dev := s.allocatable[name]; dev != nil && dev.Vfio != nil {
 				dev.Vfio.preConfigureDriver, dev.Vfio.IommuFDCdev = "", ""

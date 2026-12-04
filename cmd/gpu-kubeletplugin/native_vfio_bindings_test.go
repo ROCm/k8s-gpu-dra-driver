@@ -38,6 +38,9 @@ const nativePF = "0000:0a:00.0"
 
 func markNativeVFBound(t *testing.T, root string) {
 	t.Helper()
+	if current, _ := os.Readlink(filepath.Join(root, "sys/bus/pci/devices", nativeVF, "driver")); filepath.Base(current) == consts.VFIODriverName {
+		return
+	}
 	require.NoError(t, os.Symlink("../../../../bus/pci/drivers/vfio-pci",
 		filepath.Join(root, "sys/bus/pci/devices", nativeVF, "driver")))
 }
@@ -76,6 +79,13 @@ func newNativeVFState(t *testing.T, prebound bool) (*DeviceState, *Config, strin
 	state, err := NewDeviceState(config)
 	require.NoError(t, err)
 	require.Contains(t, state.allocatable, "gpu-vfio-0000-0a-00-1")
+	state.vfioManager.writeNativeBind = func(pci string) error {
+		if err := os.WriteFile(filepath.Join(root, "sys/bus/pci/drivers/vfio-pci/bind"), []byte(pci), 0200); err != nil {
+			return err
+		}
+		markNativeVFBound(t, root)
+		return nil
+	}
 	return state, config, root
 }
 
@@ -351,8 +361,8 @@ func TestNativeVF_OverrideCleanupFailureRemainsRetryable(t *testing.T) {
 			state, config, root := newNativeVFState(t, false)
 			_, err := state.Prepare(directClaim("claim", "gpu-vfio-0000-0a-00-1"))
 			require.NoError(t, err)
-			if bound {
-				markNativeVFBound(t, root)
+			if !bound {
+				require.NoError(t, os.Remove(filepath.Join(root, "sys/bus/pci/devices", nativeVF, "driver")))
 			}
 			override := filepath.Join(root, "sys/bus/pci/devices", nativeVF, "driver_override")
 			require.NoError(t, os.Remove(override))
