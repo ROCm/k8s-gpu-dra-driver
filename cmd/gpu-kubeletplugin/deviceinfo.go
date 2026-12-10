@@ -47,6 +47,9 @@ type AmdGpuInfo struct {
 	pcieRootAttr     deviceattribute.DeviceAttribute
 	pciBusIDAttr     deviceattribute.DeviceAttribute
 	numaNodeAttr     deviceattribute.DeviceAttribute
+	// AllowSharing publishes the GPU for several claims at once, counted by
+	// memory (WholeGPUSharing gate). Set only for GPUs with enough known memory.
+	AllowSharing bool
 }
 
 // AmdPartitionInfo represents a partition of an AMD GPU
@@ -93,15 +96,37 @@ func (d *AmdGpuInfo) GetDevice() resourceapi.Device {
 	if d.numaNodeAttr.Name != "" {
 		attributes[d.numaNodeAttr.Name] = d.numaNodeAttr.Value
 	}
-	return resourceapi.Device{
-		Name:       d.CanonicalName(),
-		Attributes: attributes,
-		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-			"memory":       {Value: *resource.NewQuantity(int64(d.MemoryBytes), resource.BinarySI)},
-			"computeUnits": {Value: *resource.NewQuantity(int64(d.ComputeUnits), resource.BinarySI)},
-			"simdUnits":    {Value: *resource.NewQuantity(int64(d.SimdUnits), resource.BinarySI)},
-		},
+	memory := resourceapi.DeviceCapacity{Value: *resource.NewQuantity(int64(d.MemoryBytes), resource.BinarySI)}
+	computeUnits := resourceapi.DeviceCapacity{Value: *resource.NewQuantity(int64(d.ComputeUnits), resource.BinarySI)}
+	simdUnits := resourceapi.DeviceCapacity{Value: *resource.NewQuantity(int64(d.SimdUnits), resource.BinarySI)}
+	device := resourceapi.Device{Name: d.CanonicalName(), Attributes: attributes}
+	if d.AllowSharing {
+		// A claim that requests no memory consumes all of it, so it gets the GPU
+		// to itself as without sharing. Compute is time-shared, not divided, so a
+		// claim consumes no computeUnits or simdUnits unless it asks.
+		step := resource.NewQuantity(consts.SharedMemoryStep, resource.BinarySI)
+		zero := resource.NewQuantity(0, resource.DecimalSI)
+		memory.RequestPolicy = &resourceapi.CapacityRequestPolicy{
+			Default:    resource.NewQuantity(d.SharedMemoryBytes(), resource.BinarySI),
+			ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: step, Step: step},
+		}
+		computeUnits.RequestPolicy = &resourceapi.CapacityRequestPolicy{Default: zero, ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: zero}}
+		simdUnits.RequestPolicy = &resourceapi.CapacityRequestPolicy{Default: zero, ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: zero}}
+		device.AllowMultipleAllocations = ptr.To(true)
 	}
+	device.Capacity = map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
+		"memory":       memory,
+		"computeUnits": computeUnits,
+		"simdUnits":    simdUnits,
+	}
+	return device
+}
+
+// SharedMemoryBytes returns the GPU memory a claim consumes when it does not
+// request memory: all of it, rounded down to consts.SharedMemoryStep because the
+// request policy's default must be a whole number of steps.
+func (d *AmdGpuInfo) SharedMemoryBytes() int64 {
+	return int64(d.MemoryBytes) / consts.SharedMemoryStep * consts.SharedMemoryStep
 }
 
 // AmdGpuVFIOInfo represents a GIM SR-IOV VF for VFIO passthrough

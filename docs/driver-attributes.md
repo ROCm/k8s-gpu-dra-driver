@@ -92,6 +92,86 @@ Capacity values for partitions:
 - `computeUnits` (quantity): number of CUs attributed to the partition
 - `simdUnits` (quantity): number of SIMD units attributed to the partition
 
+## Sharing a full GPU by memory
+
+With the `WholeGPUSharing` feature gate on, each full GPU is published with
+`allowMultipleAllocations: true`, so several ResourceClaims can be allocated
+the same GPU through consumable capacity (`DRAConsumableCapacity`, beta and on
+by default since Kubernetes 1.36). A claim requests part of the GPU's `memory`,
+and the scheduler places it only on a GPU whose unclaimed memory covers the
+request:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: engine-a
+spec:
+  devices:
+    requests:
+    - name: gpu
+      exactly:
+        deviceClassName: gpu.amd.com
+        capacity:
+          requests:
+            memory: 24Gi
+```
+
+This is the device a Strix Halo publishes with the gate on:
+
+```yaml
+- name: gpu-1-128
+  allowMultipleAllocations: true
+  attributes:
+    type:
+      string: amdgpu
+    # ...
+  capacity:
+    memory:
+      value: 65579952Ki
+      requestPolicy:
+        default: 64000Mi
+        validRange:
+          min: 256Mi
+          step: 256Mi
+    computeUnits:
+      value: "40"
+      requestPolicy:
+        default: "0"
+        validRange:
+          min: "0"
+    simdUnits:
+      value: "80"
+      requestPolicy:
+        default: "0"
+        validRange:
+          min: "0"
+```
+
+- Memory is counted, not capped. Every claim on a GPU gets the same device
+  nodes (`/dev/kfd` and the GPU's `card` and `renderD` nodes), and nothing
+  stops a container from using more memory than its claim requested. A
+  workload that does can cause out-of-memory errors in the others, so size
+  each one to stay within its request.
+- A claim that requests no `memory` consumes all of it (the `default`, which
+  is the GPU's memory rounded down to 256Mi), so it still gets the GPU to
+  itself, and prepare treats it as exclusive.
+- Requests are rounded up to a multiple of 256Mi; a request below 256Mi,
+  including `0`, consumes 256Mi.
+- Compute is time-shared, not divided: a claim consumes no `computeUnits` or
+  `simdUnits` unless it requests them, and requesting them only counts them.
+- A share can't be converted to VFIO. A claim with a `VfioDeviceConfig` must
+  consume all of the GPU's memory.
+- On an APU, `memory` is the GPU's local memory as KFD reports it: the GTT
+  size when the BIOS carve-out is smaller than GTT (65579952Ki on a Strix Halo
+  with a 512 MiB carve-out), otherwise the carve-out. That is the pool ROCm
+  allocates from. GTT is system RAM, which Kubernetes also counts as node
+  memory.
+- A GPU whose memory reads as `0` stays exclusive. Partitions and
+  auto-partition devices are unaffected.
+
+See `example/example-memory-shares.yaml` for two pods sharing one GPU.
+
 ## How to select full GPUs vs partitions in claims
 
 Use the `type` attribute selector in your ResourceClass/Claim to differentiate.
