@@ -46,6 +46,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -828,8 +829,20 @@ func TestPrepare_RejectsDevicePreparedForAnotherClaim(t *testing.T) {
 
 func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 	shareID := types.UID("3f1c2b7e-0000-4000-8000-000000000001")
+	const gib = int64(1 << 30)
+	state := &DeviceState{allocatable: AllocatableDevices{
+		"gpu-41-169":     {AmdGpu: &AmdGpuInfo{cardIndex: 41, renderIndex: 169, MemoryBytes: uint64(16 * gib)}},
+		"gpu-49-177":     {AmdGpu: &AmdGpuInfo{cardIndex: 49, renderIndex: 177, MemoryBytes: uint64(16 * gib), AllowSharing: true}},
+		"gpu-57-185":     {AmdGpu: &AmdGpuInfo{cardIndex: 57, renderIndex: 185, MemoryBytes: uint64(16 * gib), AllowSharing: true}},
+		"gpu-0-cpx-nps1": {SyntheticPartition: &SyntheticPartitionDevice{ComputePartition: consts.ComputePartitionCPX, MemoryPartition: consts.MemoryPartitionNPS1, PartitionCount: 8}},
+	}}
 	prepared := PreparedClaims{
-		"claim-a": {{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-41-169"}}},
+		"claim-a": {
+			{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-41-169"}},
+			{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-49-177"}, GPUShareID: "share-a"},
+			{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-0-cpx-nps1"}},
+		},
+		"claim-c": {{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-57-185"}}},
 	}
 	claimWith := func(uid string, result resourceapi.DeviceRequestAllocationResult) *resourceapi.ResourceClaim {
 		return &resourceapi.ResourceClaim{
@@ -842,34 +855,90 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 	result := func(pool, device string) resourceapi.DeviceRequestAllocationResult {
 		return resourceapi.DeviceRequestAllocationResult{Request: "gpu", Driver: consts.DriverName, Pool: pool, Device: device}
 	}
+	share := func(device string, memory int64) resourceapi.DeviceRequestAllocationResult {
+		r := result("node", device)
+		r.ShareID = &shareID
+		if memory > 0 {
+			r.ConsumedCapacity = map[resourceapi.QualifiedName]resource.Quantity{"memory": *resource.NewQuantity(memory, resource.BinarySI)}
+		}
+		return r
+	}
 
 	tests := []struct {
-		name    string
-		claim   *resourceapi.ResourceClaim
-		wantErr bool
+		name      string
+		claim     *resourceapi.ResourceClaim
+		wantOwner string
 	}{
-		{"same device in another claim", claimWith("claim-b", result("node", "gpu-41-169")), true},
-		{"different device", claimWith("claim-b", result("node", "gpu-49-177")), false},
-		{"same device name in another pool", claimWith("claim-b", result("other-node", "gpu-41-169")), false},
-		{"same claim", claimWith("claim-a", result("node", "gpu-41-169")), false},
+		{"same device in another claim", claimWith("claim-b", result("node", "gpu-41-169")), "claim-a"},
+		{"different device", claimWith("claim-b", result("node", "gpu-65-193")), ""},
+		{"same device name in another pool", claimWith("claim-b", result("other-node", "gpu-41-169")), ""},
+		{"same claim", claimWith("claim-a", result("node", "gpu-41-169")), ""},
 		{"another driver's device", claimWith("claim-b", resourceapi.DeviceRequestAllocationResult{
-			Request: "gpu", Driver: "gpu.example.com", Pool: "node", Device: "gpu-41-169"}), false},
-		{"share of a multi-allocatable device", claimWith("claim-b", func() resourceapi.DeviceRequestAllocationResult {
-			r := result("node", "gpu-41-169")
-			r.ShareID = &shareID
-			return r
-		}()), false},
-		{"unallocated claim", &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim-b"}}, false},
+			Request: "gpu", Driver: "gpu.example.com", Pool: "node", Device: "gpu-41-169"}), ""},
+		{"share of a synthetic-partition device", claimWith("claim-b", share("gpu-0-cpx-nps1", 0)), ""},
+		{"share ID on a GPU not published for sharing", claimWith("claim-b", share("gpu-41-169", 4*gib)), "claim-a"},
+		{"share beside another share", claimWith("claim-b", share("gpu-49-177", 4*gib)), ""},
+		{"all memory beside a share", claimWith("claim-b", share("gpu-49-177", 16*gib)), "claim-a"},
+		{"no consumed capacity beside a share", claimWith("claim-b", share("gpu-49-177", 0)), "claim-a"},
+		{"share beside a claim that holds the GPU alone", claimWith("claim-b", share("gpu-57-185", 4*gib)), "claim-c"},
+		{"unallocated claim", &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim-b"}}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateNoOverlappingPreparedDevices(tt.claim, prepared)
-			if tt.wantErr {
+			err := state.validateNoOverlappingPreparedDevices(tt.claim, prepared)
+			if tt.wantOwner != "" {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "claim-a")
+				assert.Contains(t, err.Error(), tt.wantOwner)
 				return
 			}
 			assert.NoError(t, err)
 		})
 	}
+}
+
+// Converting a GPU to VFIO takes it from every claim using it, so a claim that
+// holds only a memory share of a shared GPU must not convert it. A claim that
+// consumed all of the GPU's memory holds it alone and may.
+func TestPrepareDevices_VfioOnSharedGPU(t *testing.T) {
+	enableVFIOPassthrough(t)
+	allNodes := []string{"dev/vfio/42", "dev/vfio/vfio", "dev/vfio/devices/vfio5", "dev/iommu"}
+	shareID := types.UID("3f1c2b7e-0000-4000-8000-000000000001")
+	sharedClaim := func(memory string) *resourceapi.ResourceClaim {
+		claim := vfioClaim("gpu-0-128", `{"backendPolicy":"RequireIommuFD"}`)
+		result := &claim.Status.Allocation.Devices.Results[0]
+		result.ShareID = &shareID
+		result.ConsumedCapacity = map[resourceapi.QualifiedName]resource.Quantity{"memory": resource.MustParse(memory)}
+		return claim
+	}
+
+	t.Run("a share is refused and the GPU is left alone", func(t *testing.T) {
+		state, root := setupConvertibleGPU(t, true, allNodes...)
+		state.cdi = &CDIHandler{}
+		gpu := state.allocatable["gpu-0-128"].AmdGpu
+		gpu.MemoryBytes, gpu.AllowSharing = 16<<30, true
+
+		_, err := state.prepareDevices(sharedClaim("4Gi"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "shared with other claims")
+
+		assertRestoredGPU(t, state, "gpu-0-128")
+		bound, err := os.ReadFile(filepath.Join(root, "sys/bus/pci/drivers/vfio-pci/bind"))
+		require.NoError(t, err)
+		assert.Empty(t, bound)
+	})
+
+	t.Run("all of the GPU's memory converts it", func(t *testing.T) {
+		state, _ := setupConvertibleGPU(t, true, allNodes...)
+		state.cdi = &CDIHandler{}
+		gpu := state.allocatable["gpu-0-128"].AmdGpu
+		gpu.MemoryBytes, gpu.AllowSharing = 16<<30, true
+
+		pd, err := state.prepareDevices(sharedClaim("16Gi"))
+		require.NoError(t, err)
+		require.Len(t, pd, 1)
+		assert.Empty(t, pd[0].GPUShareID)
+		assert.Equal(t, consts.VfioDeviceType, state.allocatable["gpu-0-128"].Type())
+		require.NoError(t, state.unprepareDevices("claim-uid", pd))
+		assertRestoredGPU(t, state, "gpu-0-128")
+	})
 }

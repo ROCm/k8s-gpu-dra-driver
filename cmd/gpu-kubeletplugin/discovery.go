@@ -131,6 +131,20 @@ func wholeGPUBaseline(allAMDGPUs map[string]map[string]interface{}, parentKey st
 	return simdUnits, computeUnits, memoryBytes
 }
 
+// shareable reports whether a full GPU is published for sharing. A GPU needs at
+// least two memory steps, since the request policy's minimum plus one step must
+// fit in its capacity; a GPU whose memory is unreadable (0) stays exclusive.
+func shareable(gpuSharing bool, pciAddr string, memoryBytes uint64) bool {
+	if !gpuSharing {
+		return false
+	}
+	if memoryBytes < 2*consts.SharedMemoryStep {
+		klog.Warningf("GPU %s has %d bytes of memory, too little to share; publishing it for exclusive use", pciAddr, memoryBytes)
+		return false
+	}
+	return true
+}
+
 type topologyAttrs struct {
 	pcieRoot deviceattribute.DeviceAttribute
 	pciBusID deviceattribute.DeviceAttribute
@@ -232,6 +246,8 @@ func enumerateAMDGPUs(
 		configs = nodePartitionConfigs(allAMDGPUs)
 	}
 
+	gpuSharing := featuregates.Enabled(featuregates.WholeGPUSharing)
+
 	for _, key := range keys {
 		gpuInfoMap := allAMDGPUs[key]
 		// XCP partitions have platform keys (amdgpu_xcp_N) but share the
@@ -295,6 +311,7 @@ func enumerateAMDGPUs(
 					ComputeUnits:     computeUnits,
 					NumaNode:         gpuInfoMap["numaNode"].(int),
 					MemoryBytes:      totalMemory,
+					AllowSharing:     shareable(gpuSharing, pciAddr, totalMemory),
 				}
 				device := &AllocatableDevice{AmdGpu: amdGpuInfo}
 				alldevices[device.CanonicalName()] = device
@@ -364,6 +381,7 @@ func enumerateAMDGPUs(
 				if computePartitionType != "" && memoryPartitionType != "" {
 					partitionProfile = fmt.Sprintf("%s_%s", computePartitionType, memoryPartitionType)
 				}
+				totalMemory := getMemoryBytes(gpuInfoMap, "device", pciAddr)
 
 				amdGpuInfo := &AmdGpuInfo{
 					PCIAddress:       pciAddr,
@@ -381,7 +399,8 @@ func enumerateAMDGPUs(
 					SimdUnits:        simdUnits,
 					ComputeUnits:     computeUnits,
 					NumaNode:         gpuInfoMap["numaNode"].(int),
-					MemoryBytes:      getMemoryBytes(gpuInfoMap, "device", pciAddr),
+					MemoryBytes:      totalMemory,
+					AllowSharing:     shareable(gpuSharing, pciAddr, totalMemory),
 				}
 
 				// Create allocatable device for the full GPU
