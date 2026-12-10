@@ -45,30 +45,37 @@ func TestSemverDriverVersion(t *testing.T) {
 
 func TestGfxTargetName(t *testing.T) {
 	tests := []struct {
-		version int64
-		want    string
+		version      int64
+		asicRevision int64
+		want         string
 	}{
-		{90402, "gfx942"},
-		{90010, "gfx90a"},
-		{100300, "gfx1030"},
-		{110501, "gfx1151"},
-		{120001, "gfx1201"},
-		{0, ""},
+		{90402, 1, "gfx942"},
+		{90010, 1, "gfx90a"},
+		{100300, 0, "gfx1030"},
+		{110501, 0, "gfx1151"},
+		{120001, 0, "gfx1201"},
+		{120500, 0, "gfx1250-strict"},
+		{120500, 1, "gfx1250"},
+		{120501, 0, "gfx1251"},
+		{0, 0, ""},
 	}
 	for _, tt := range tests {
-		if got := GfxTargetName(tt.version); got != tt.want {
-			t.Errorf("GfxTargetName(%d) = %q, want %q", tt.version, got, tt.want)
+		if got := GfxTargetName(tt.version, tt.asicRevision); got != tt.want {
+			t.Errorf("GfxTargetName(%d, %d) = %q, want %q", tt.version, tt.asicRevision, got, tt.want)
 		}
 	}
 }
 
-// The properties below are an integrated GPU's KFD node, as the kernel writes it,
-// trimmed to the fields GetTopologyInfo reads; node 0 is the CPU.
+// The properties below are KFD nodes, as the kernel writes them, trimmed to the
+// fields GetTopologyInfo reads: node 0 is the CPU, node 1 a Strix Halo (its real
+// capability, ASIC revision 0), and nodes 2 and 3 gfx1250 at ASIC revisions 0 and 1.
 func TestGetTopologyInfoReadsGfxTarget(t *testing.T) {
 	root := t.TempDir()
 	nodes := map[string]string{
 		"0": "cpu_cores_count 32\nsimd_count 0\ngfx_target_version 0\nlocation_id 0\ndomain 0\ndrm_render_minor 0\n",
-		"1": "cpu_cores_count 0\nsimd_count 80\nsimd_per_cu 2\ngfx_target_version 110501\nlocation_id 49664\ndomain 0\ndrm_render_minor 128\n",
+		"1": "cpu_cores_count 0\nsimd_count 80\nsimd_per_cu 2\ngfx_target_version 110501\nlocation_id 49664\ndomain 0\ndrm_render_minor 128\ncapability 671326848\n",
+		"2": "cpu_cores_count 0\nsimd_count 80\nsimd_per_cu 2\ngfx_target_version 120500\nlocation_id 768\ndomain 0\ndrm_render_minor 136\ncapability 671326848\n",
+		"3": "cpu_cores_count 0\nsimd_count 80\nsimd_per_cu 2\ngfx_target_version 120500\nlocation_id 1024\ndomain 0\ndrm_render_minor 144\ncapability 675521152\n",
 	}
 	for node, properties := range nodes {
 		dir := filepath.Join(root, "topology", "nodes", node)
@@ -85,17 +92,19 @@ func TestGetTopologyInfoReadsGfxTarget(t *testing.T) {
 
 	topology := GetTopologyInfo(root)
 
-	if len(topology) != 1 {
-		t.Fatalf("got %d GPU nodes, want 1: %v", len(topology), topology)
+	if len(topology) != 3 {
+		t.Fatalf("got %d GPU nodes, want 3: %v", len(topology), topology)
 	}
-	info := topology[128]
-	if info == nil {
-		t.Fatalf("no entry for renderD128: %v", topology)
-	}
-	if info.GfxTarget != "gfx1151" {
-		t.Errorf("GfxTarget = %q, want gfx1151", info.GfxTarget)
-	}
-	if info.CUCount != 40 {
-		t.Errorf("CUCount = %d, want 40", info.CUCount)
+	for render, want := range map[int]string{128: "gfx1151", 136: "gfx1250-strict", 144: "gfx1250"} {
+		info := topology[render]
+		if info == nil {
+			t.Fatalf("no entry for renderD%d: %v", render, topology)
+		}
+		if info.GfxTarget != want {
+			t.Errorf("renderD%d: GfxTarget = %q, want %q", render, info.GfxTarget, want)
+		}
+		if info.CUCount != 40 {
+			t.Errorf("renderD%d: CUCount = %d, want 40", render, info.CUCount)
+		}
 	}
 }

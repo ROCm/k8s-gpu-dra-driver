@@ -37,7 +37,8 @@ The following attributes are attached to each full GPU device:
   of the same model share the same `deviceID`.
 - `gfxTarget` (string): the GPU's LLVM target name, as ROCm names it, from
   KFD's `gfx_target_version` (e.g., `gfx942` or `gfx1151`); omitted when KFD
-  reports none
+  reports none. A gfx1250 at ASIC revision 0 (A0) is `gfx1250-strict`, as
+  ROCm's runtime reports it unless `HSA_DISABLE_GFX12_STRICT=1`
 - `productName` (string): Product name (normalized)
 - `driverVersion` (semver): Kernel driver version
 - `partitionProfile` (string): For platforms that support partitioning, the
