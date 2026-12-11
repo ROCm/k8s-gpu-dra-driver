@@ -1145,3 +1145,79 @@ func TestEnumerateSyntheticPartitions_DeviceNamesMatchCanonical(t *testing.T) {
 		}
 	}
 }
+
+func newSharingTestGPU(allowSharing bool, memoryBytes uint64) *AmdGpuInfo {
+	return &AmdGpuInfo{
+		cardIndex:    1,
+		renderIndex:  128,
+		MemoryBytes:  memoryBytes,
+		ComputeUnits: 40,
+		SimdUnits:    80,
+		AllowSharing: allowSharing,
+	}
+}
+
+func TestAmdGpuInfo_GetDevice_SharingOff(t *testing.T) {
+	d := newSharingTestGPU(false, 16<<30).GetDevice()
+
+	require.Nil(t, d.AllowMultipleAllocations)
+	for name, c := range d.Capacity {
+		require.Nil(t, c.RequestPolicy, "capacity %s", name)
+	}
+}
+
+// The memory policy must pass the API server's checks (default and max on the
+// min+k*step grid, min+step within the value), or the whole ResourceSlice is
+// rejected. 65579952Ki is the memory a Strix Halo publishes, which is not a
+// multiple of the step.
+func TestAmdGpuInfo_GetDevice_SharingOn(t *testing.T) {
+	const strixHaloMemory = 65579952 * 1024
+	d := newSharingTestGPU(true, strixHaloMemory).GetDevice()
+
+	require.NotNil(t, d.AllowMultipleAllocations)
+	require.True(t, *d.AllowMultipleAllocations)
+
+	memory := d.Capacity["memory"]
+	require.Equal(t, int64(strixHaloMemory), memory.Value.Value())
+	policy := memory.RequestPolicy
+	require.NotNil(t, policy)
+	require.NotNil(t, policy.ValidRange)
+	require.Nil(t, policy.ValidRange.Max)
+	minimum, step, def := policy.ValidRange.Min.Value(), policy.ValidRange.Step.Value(), policy.Default.Value()
+	require.Equal(t, int64(consts.SharedMemoryStep), minimum)
+	require.Equal(t, int64(consts.SharedMemoryStep), step)
+	require.Equal(t, int64(64000<<20), def, "default is all memory rounded down to the step")
+	require.Zero(t, (def-minimum)%step)
+	require.LessOrEqual(t, def, memory.Value.Value())
+	require.LessOrEqual(t, minimum+step, memory.Value.Value())
+
+	for _, name := range []resourceapi.QualifiedName{"computeUnits", "simdUnits"} {
+		c := d.Capacity[name]
+		require.NotNil(t, c.RequestPolicy, "capacity %s", name)
+		require.True(t, c.RequestPolicy.Default.IsZero(), "capacity %s", name)
+		require.True(t, c.RequestPolicy.ValidRange.Min.IsZero(), "capacity %s", name)
+	}
+	computeUnits, simdUnits := d.Capacity["computeUnits"].Value, d.Capacity["simdUnits"].Value
+	require.Equal(t, int64(40), computeUnits.Value())
+	require.Equal(t, int64(80), simdUnits.Value())
+}
+
+func TestShareable(t *testing.T) {
+	tests := []struct {
+		name       string
+		gpuSharing bool
+		memory     uint64
+		want       bool
+	}{
+		{"gate off", false, 16 << 30, false},
+		{"gate on", true, 16 << 30, true},
+		{"unreadable memory", true, 0, false},
+		{"one step only", true, consts.SharedMemoryStep, false},
+		{"two steps", true, 2 * consts.SharedMemoryStep, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, shareable(tt.gpuSharing, "0000:c3:00.0", tt.memory))
+		})
+	}
+}

@@ -1,0 +1,78 @@
+## Two pods share one GPU, each counted for part of its memory.
+## Requires the WholeGPUSharing feature gate (featureGates.WholeGPUSharing=true).
+## Memory is counted by the scheduler, not capped: keep each workload within
+## its request.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-test
+
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  namespace: gpu-test
+  name: engine-a
+spec:
+  devices:
+    requests:
+    - name: gpu
+      exactly:
+        deviceClassName: gpu.amd.com
+        capacity:
+          requests:
+            memory: 24Gi
+
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  namespace: gpu-test
+  name: engine-b
+spec:
+  devices:
+    requests:
+    - name: gpu
+      exactly:
+        deviceClassName: gpu.amd.com
+        capacity:
+          requests:
+            memory: 16Gi
+
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: gpu-test
+  name: engine-a
+spec:
+  containers:
+  - name: ctr0
+    image: docker.io/rocm/pytorch:latest
+    command: ["bash", "-c"]
+    args: ["/opt/rocm/bin/rocm-smi --showmeminfo vram gtt; sleep infinity"]
+    resources:
+      claims:
+      - name: gpu
+  resourceClaims:
+  - name: gpu
+    resourceClaimName: engine-a
+
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: gpu-test
+  name: engine-b
+spec:
+  containers:
+  - name: ctr0
+    image: docker.io/rocm/pytorch:latest
+    command: ["bash", "-c"]
+    args: ["/opt/rocm/bin/rocm-smi --showmeminfo vram gtt; sleep infinity"]
+    resources:
+      claims:
+      - name: gpu
+  resourceClaims:
+  - name: gpu
+    resourceClaimName: engine-b

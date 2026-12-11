@@ -74,6 +74,20 @@ func getMemoryBytes(gpuInfoMap map[string]interface{}, deviceType, pciAddr strin
 	return 0
 }
 
+// shareable reports whether a full GPU is published for sharing. A GPU needs at
+// least two memory steps, since the request policy's minimum plus one step must
+// fit in its capacity; a GPU whose memory is unreadable (0) stays exclusive.
+func shareable(gpuSharing bool, pciAddr string, memoryBytes uint64) bool {
+	if !gpuSharing {
+		return false
+	}
+	if memoryBytes < 2*consts.SharedMemoryStep {
+		klog.Warningf("GPU %s has %d bytes of memory, too little to share; publishing it for exclusive use", pciAddr, memoryBytes)
+		return false
+	}
+	return true
+}
+
 type topologyAttrs struct {
 	pcieRoot deviceattribute.DeviceAttribute
 	pciBusID deviceattribute.DeviceAttribute
@@ -155,6 +169,8 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 		gpuPCIAddresses = make(map[int]string)
 	}
 
+	gpuSharing := featuregates.Enabled(featuregates.WholeGPUSharing)
+
 	for _, pciAddr := range pciAddrs {
 		gpuInfoMap := allAMDGPUs[pciAddr]
 
@@ -214,6 +230,7 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 					ComputeUnits:     computeUnits,
 					NumaNode:         gpuInfoMap["numaNode"].(int),
 					MemoryBytes:      totalMemory,
+					AllowSharing:     shareable(gpuSharing, pciAddr, totalMemory),
 				}
 				device := &AllocatableDevice{AmdGpu: amdGpuInfo}
 				alldevices[device.CanonicalName()] = device
@@ -277,7 +294,8 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 					SimdUnits:        simdUnits,
 					ComputeUnits:     computeUnits,
 					NumaNode:         gpuInfoMap["numaNode"].(int),
-					MemoryBytes:      getMemoryBytes(gpuInfoMap, "device", pciAddr),
+					MemoryBytes:      totalMemory,
+					AllowSharing:     shareable(gpuSharing, pciAddr, totalMemory),
 				}
 
 				// Create allocatable device for the full GPU
