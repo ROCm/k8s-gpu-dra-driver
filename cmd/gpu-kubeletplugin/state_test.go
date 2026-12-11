@@ -53,6 +53,7 @@ import (
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
+	cdispec "tags.cncf.io/container-device-interface/specs-go"
 )
 
 type observingCheckpointManager struct {
@@ -824,6 +825,87 @@ func TestPrepare_RejectsDevicePreparedForAnotherClaim(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, devices, 1)
 	assert.Equal(t, "gpu-0-128", devices[0].DeviceName)
+}
+
+// checkpointedGPUState returns a DeviceState whose checkpoint holds an
+// exclusive GPU claim, as after a node reboot, with no CDI spec written yet.
+func checkpointedGPUState(t *testing.T) (*DeviceState, *resourceapi.ResourceClaim, string) {
+	t.Helper()
+	cdiRoot := t.TempDir()
+	cdi, err := NewCDIHandler(&Config{flags: &Flags{cdiRoot: cdiRoot, nodeName: "node"}})
+	require.NoError(t, err)
+	cm, err := checkpointmanager.NewCheckpointManager(t.TempDir())
+	require.NoError(t, err)
+
+	const claimUID = "claim-uid"
+	device := &PreparedDevice{
+		Device: drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: "gpu-1-128"},
+		ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{
+			DeviceNodes: []*cdispec.DeviceNode{
+				{Path: "/dev/kfd", HostPath: "/dev/kfd", Type: "c", Major: 235, Permissions: "rwm"},
+				{Path: "/dev/dri/card1", HostPath: "/dev/dri/card1", Type: "c", Major: 226, Minor: 1, Permissions: "rwm"},
+				{Path: "/dev/dri/renderD128", HostPath: "/dev/dri/renderD128", Type: "c", Major: 226, Minor: 128, Permissions: "rwm"},
+			},
+		}},
+	}
+	device.CdiDeviceIds = cdi.GetClaimDevices(claimUID, []*PreparedDevice{device})
+	cp := newCheckpoint()
+	cp.V1.PreparedClaims[claimUID] = PreparedDevices{device}
+	require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: claimUID},
+		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+			Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu", Driver: consts.DriverName, Pool: "node", Device: "gpu-1-128"},
+			}},
+		}},
+	}
+	return &DeviceState{cdi: cdi, checkpointManager: cm}, claim, cdiRoot
+}
+
+// The checkpoint survives a node reboot but the CDI spec dir (tmpfs) does not:
+// Prepare of a checkpointed claim must write the claim's spec again.
+func TestPrepare_CheckpointedClaimRewritesMissingCDISpec(t *testing.T) {
+	state, claim, cdiRoot := checkpointedGPUState(t)
+	require.Empty(t, claimSpecFiles(t, cdiRoot))
+
+	devices, err := state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+
+	files := claimSpecFiles(t, cdiRoot)
+	require.Len(t, files, 1)
+	spec, err := cdiapi.ReadSpec(filepath.Join(cdiRoot, files[0]), 0)
+	require.NoError(t, err)
+	require.Len(t, spec.Devices, 1)
+	assert.Equal(t, cdiKind+"="+spec.Devices[0].Name, devices[0].CdiDeviceIds[1])
+	var paths []string
+	for _, n := range spec.Devices[0].ContainerEdits.DeviceNodes {
+		paths = append(paths, n.HostPath)
+	}
+	assert.Equal(t, []string{"/dev/kfd", "/dev/dri/card1", "/dev/dri/renderD128"}, paths)
+}
+
+func TestPrepare_CheckpointedClaimKeepsExistingCDISpec(t *testing.T) {
+	state, claim, cdiRoot := checkpointedGPUState(t)
+	cp := newCheckpoint()
+	require.NoError(t, state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp))
+	prepared := cp.V1.PreparedClaims[string(claim.UID)]
+	require.NoError(t, state.cdi.CreateClaimSpecFile(string(claim.UID), prepared))
+	files := claimSpecFiles(t, cdiRoot)
+	require.Len(t, files, 1)
+	before, err := os.ReadFile(filepath.Join(cdiRoot, files[0]))
+	require.NoError(t, err)
+
+	devices, err := state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	assert.Equal(t, prepared[0].CdiDeviceIds, devices[0].CdiDeviceIds)
+	assert.Equal(t, files, claimSpecFiles(t, cdiRoot))
+	after, err := os.ReadFile(filepath.Join(cdiRoot, files[0]))
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after))
 }
 
 func TestValidateNoOverlappingPreparedDevices(t *testing.T) {

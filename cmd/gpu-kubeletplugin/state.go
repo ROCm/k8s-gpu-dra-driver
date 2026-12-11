@@ -223,6 +223,11 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 	preparedClaims := checkpoint.V1.PreparedClaims
 
 	if preparedClaims[claimUID] != nil {
+		// The checkpoint outlives a node reboot but the CDI spec dir is usually
+		// tmpfs, so rewrite the claim's spec before handing its devices back.
+		if err := s.cdi.CreateClaimSpecFile(claimUID, preparedClaims[claimUID]); err != nil {
+			return nil, fmt.Errorf("unable to recreate CDI spec file for claim from checkpoint: %v", err)
+		}
 		return preparedClaims[claimUID].GetDevices(), nil
 	}
 
