@@ -29,6 +29,9 @@ kubectl get resourceclaim <name> -o yaml
 kubectl describe pod <name>
 ```
 
+To collect everything below in one archive for a bug report, run the
+[tech-support script](#collecting-tech-support) instead.
+
 ## Common issues
 
 ### Driver pod stuck in Init state
@@ -114,6 +117,80 @@ kubectl describe pod <name>
 - **Sysfs-dependent attributes:** Device attributes are read from sysfs at discovery time. Attributes not exposed by the kernel driver or hardware will not appear in ResourceSlices. Documentation and examples may reference attributes that are not available on all GPU models.
 - **Unreadable VRAM:** When sysfs does not report a valid VRAM size, the driver publishes `memory: 0` and logs a warning. Memory-aware claims should require a positive capacity behind an existence guard (see the selector example in the driver attributes reference). Restart the driver after correcting the underlying sysfs/driver issue so discovery runs again.
 
+## Collecting tech-support
+
+`scripts/techsupport-dump.sh` collects the logs, manifests and node state
+needed to debug a failed DRA run into a single `.tgz`. It needs only `kubectl`
+(or `oc`) and your kubeconfig (`KUBECONFIG` is honoured). It is best-effort:
+a command that fails is recorded in `errors.txt` and the run continues, so it
+also works when the plugin pod is CrashLooping or a `resource.k8s.io` kind is
+not served by your cluster. It only reads from the cluster, apart from one
+short-lived node debug pod per GPU node (see below). Secrets are never read.
+
+```bash
+# From a clone of this repository, or download the script from the main branch
+curl -fsSLO https://raw.githubusercontent.com/ROCm/k8s-gpu-dra-driver/main/scripts/techsupport-dump.sh
+chmod +x techsupport-dump.sh
+
+./techsupport-dump.sh                       # auto-detects the driver namespace
+./techsupport-dump.sh -n kube-amd-gpu --since 2h --node gpu-node-1
+./techsupport-dump.sh --kubectl oc -o /tmp  # OpenShift, custom output dir
+```
+
+The script prints the archive path when done, for example
+`./dra-techsupport-20260101T120000Z.tgz`.
+
+| Flag | Meaning |
+|---|---|
+| `-n, --namespace NS` | Driver namespace (default: found by label across all namespaces) |
+| `-l, --selector SEL` | Plugin pod label selector (default `app.kubernetes.io/component=kubeletplugin`) |
+| `-o, --output-dir DIR` | Where to write the directory and archive (default: current directory) |
+| `--node NAME` | Only collect node-level data for this node (repeatable) |
+| `--since DUR` / `--tail N` | Log and kubelet journal window (default `24h`) and max lines per container (default `10000`) |
+| `--kubectl CMD` | Client to use, e.g. `oc` or `"kubectl --context foo"` |
+| `--debug-image IMG` | Image for the node debug pod (default: the DaemonSet's `driver-init` image) |
+| `--kubelet-unit UNIT` | systemd unit for the kubelet journal. Default: `kubelet`, else the first existing of `k3s`, `k3s-agent`, `rke2-server`, `rke2-agent`; the unit used is the first line of `kubelet-journal-dra.txt` |
+| `--no-node-debug` | Do not create the node debug pod (kubelet journal and `amd-smi` are then missing) |
+| `--timeout SECS` | Per-command timeout (default `120`) |
+
+### What is collected
+
+```
+dra-techsupport-<timestamp>/
+  SUMMARY.txt        every item with ok / n/a / FAIL status
+  errors.txt         one line per failed command
+  cluster/           Kubernetes version, nodes, API versions, all events
+  dra/               ResourceSlices, DeviceClasses, ResourceClaims,
+                     ResourceClaimTemplates (all namespaces, yaml + wide),
+                     plugin DaemonSet (yaml, describe), image/args/env/feature
+                     gates in use, namespace events, webhook Deployment and
+                     webhook configuration (if installed)
+  pods/<pod>/        pod.yaml, describe, events, and logs/<container>.log and
+                     <container>.previous.log for all init and regular containers
+  nodes/<node>/      node.yaml (taints, cordon state), describe, events,
+                     kubelet-journal-dra.txt, plugin-registry-dir.txt,
+                     plugins-dir.txt, cdi-specs.txt, lsmod.txt, dmesg.txt,
+                     amd-smi-list.txt, amd-smi-partition.txt
+```
+
+Node-level data is read from the plugin pod with `kubectl exec` where the pod
+has access (kubelet plugin and registry directories, CDI directory, `lsmod`,
+`dmesg`). The plugin pod cannot see the kubelet journal and its image does not
+contain the `amd-smi` command, so those, and any `exec` item that failed, are
+collected with a temporary `kubectl debug node/<node>` pod that runs
+`chroot /host`. This needs permission to create a privileged pod in the driver
+namespace and a host-installed `amd-smi` (looked up on `PATH`, `/opt/rocm/bin`, `/opt/rocm-*/bin` and `/opt/rocm/core-*/bin`);
+if either is missing the corresponding file records the reason. Nothing is written on the node.
+
+### Attaching to a bug report
+
+Review the archive if your cluster data is sensitive (pod specs, node names
+and kernel logs are included), then attach the `.tgz` to the
+[GitHub issue](https://github.com/ROCm/k8s-gpu-dra-driver/issues/new?template=bug_report.md)
+or Jira ticket together with the description described in
+[Reporting issues](#reporting-issues). If the file is too large, re-run with a
+smaller `--since`, `--tail` or `--node`.
+
 ## Reporting issues
 
 When opening a GitHub issue, include the following information to help us diagnose the problem quickly.
@@ -127,6 +204,10 @@ When opening a GitHub issue, include the following information to help us diagno
 - AMD GPU kernel driver version: `modinfo amdgpu | grep ^version`
 
 ### Diagnostic output
+
+Run the [tech-support script](#collecting-tech-support) and attach the
+resulting archive. It contains everything listed below. To collect by hand
+instead:
 
 - Driver pod logs: `kubectl logs -n <namespace> <pod> -c plugin`
 - ResourceSlice listing: `kubectl get resourceslices -o yaml`
