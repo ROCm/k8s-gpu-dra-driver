@@ -382,3 +382,51 @@ func SetMemoryPartition(gpuIndex int, mode string) error {
 // Note: the driver reload that must follow a memory-partition change no longer
 // lives here. ROCm 10.0 removed amdsmi_gpu_driver_reload(), so the inbox amdgpu
 // module is reloaded directly via modprobe; see kmm.ReloadInboxDriver.
+
+// MarketNames returns the marketing name AMD SMI reports for every enumerated
+// GPU (e.g. "AMD Instinct MI350X", as in `amd-smi static` MARKET_NAME), keyed by
+// lower-case PCI address ("0000:19:00.0"). GPUs whose name cannot be read or is
+// empty are omitted.
+//
+// It is a read-only fallback for device discovery, which runs whether or not
+// Init has been called. If the library is already initialized it is used as-is
+// and left initialized; otherwise it is initialized for the duration of the call
+// and shut down again, so a later Init still performs a normal first-time init.
+// initMu is held throughout, so this cannot interleave with Init/Shutdown.
+//
+// Returns an error when AMD SMI cannot be initialized or enumerated.
+func MarketNames() (map[string]string, error) {
+	initMu.Lock()
+	defer initMu.Unlock()
+
+	if !initDone {
+		if ret := C.amdsmi_init(C.AMDSMI_INIT_AMD_GPUS); ret != C.AMDSMI_STATUS_SUCCESS {
+			return nil, fmt.Errorf("amdsmi_init failed with status %d", int(ret))
+		}
+		defer C.amdsmi_shut_down()
+	}
+
+	handles, err := enumerateGPUHandles()
+	if err != nil {
+		return nil, fmt.Errorf("failed to enumerate GPU handles: %v", err)
+	}
+
+	names := make(map[string]string, len(handles))
+	for i, handle := range handles {
+		var bdf C.amdsmi_bdf_t
+		if ret := C.amdsmi_get_gpu_device_bdf(handle, &bdf); ret != C.AMDSMI_STATUS_SUCCESS {
+			klog.Warningf("amdsmi_get_gpu_device_bdf failed for enumerated GPU %d with status %d, skipping", i, int(ret))
+			continue
+		}
+		addr := formatBDF(bdfToUint64(bdf))
+		var info C.amdsmi_asic_info_t
+		if ret := C.amdsmi_get_gpu_asic_info(handle, &info); ret != C.AMDSMI_STATUS_SUCCESS {
+			klog.Warningf("amdsmi_get_gpu_asic_info failed for GPU %s with status %d, skipping", addr, int(ret))
+			continue
+		}
+		if name := strings.TrimSpace(C.GoString(&info.market_name[0])); name != "" {
+			names[addr] = name
+		}
+	}
+	return names, nil
+}

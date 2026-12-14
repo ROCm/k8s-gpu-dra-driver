@@ -344,21 +344,23 @@ func readSysfsFile(path string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// readProductName reads the product_name from sysfs for a PCI device.
+// readProductName reads the product_name from sysfs for a PCI device. It is
+// sysfs-only: VFIO-bound PFs have no amdgpu driver, so AMD SMI cannot enumerate
+// them and is not used as a fallback. An empty DRM-path file falls through to the
+// direct product_name file.
 func readProductName(pciAddr string) string {
 	// Try the DRM card path first.
 	matches, _ := filepath.Glob(filepath.Join(PCIDevicePath, pciAddr, "drm/card*/device/product_name"))
 	if len(matches) > 0 {
 		if data, err := os.ReadFile(matches[0]); err == nil {
-			replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
-			return replacer.Replace(strings.TrimSpace(string(data)))
+			if name := normalizeProductName(string(data)); name != "" {
+				return name
+			}
 		}
 	}
 	// Fallback: try device/product_name directly.
-	path := filepath.Join(PCIDevicePath, pciAddr, "product_name")
-	if data, err := os.ReadFile(path); err == nil {
-		replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
-		return replacer.Replace(strings.TrimSpace(string(data)))
+	if data, err := os.ReadFile(filepath.Join(PCIDevicePath, pciAddr, "product_name")); err == nil {
+		return normalizeProductName(string(data))
 	}
 	return ""
 }

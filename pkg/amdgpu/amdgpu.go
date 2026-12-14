@@ -29,7 +29,72 @@ import (
 	"strings"
 
 	"github.com/golang/glog"
+	klog "k8s.io/klog/v2"
+
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdsmi"
 )
+
+// marketNamesLookup returns AMD SMI market names keyed by lower-case PCI
+// address. It is a variable so tests can stub the cgo layer.
+var marketNamesLookup = amdsmi.MarketNames
+
+// marketNameSource lazily fetches the AMD SMI market names at most once. Create
+// one per discovery pass so that a node with many GPUs needing the fallback does
+// a single AMD SMI init cycle, and nothing is cached across passes.
+type marketNameSource struct {
+	fetched bool
+	names   map[string]string
+	err     error
+}
+
+// get returns the market name for pciAddr, fetching the full map on first use.
+func (m *marketNameSource) get(pciAddr string) (string, error) {
+	if !m.fetched {
+		m.fetched = true
+		m.names, m.err = marketNamesLookup()
+	}
+	if m.err != nil {
+		return "", m.err
+	}
+	name := m.names[strings.ToLower(pciAddr)]
+	if name == "" {
+		return "", fmt.Errorf("AMD SMI reported no market name for %s", pciAddr)
+	}
+	return name, nil
+}
+
+// normalizeProductName trims the name and rewrites it into the attribute form
+// (spaces to underscores, parentheses dropped).
+func normalizeProductName(name string) string {
+	replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
+	return replacer.Replace(strings.TrimSpace(name))
+}
+
+// resolveProductName returns the normalized product name for a GPU. sysfsName is
+// the raw content of the sysfs product_name file and sysfsErr the error from
+// reading it (nil when the read succeeded). sysfs is the primary source. Some
+// GPUs (e.g. MI350P) expose an empty product_name, so when it is missing or empty
+// the AMD SMI market name from smi is used. A warning naming the GPU is logged
+// only when both sources fail, in which case "" is returned.
+func resolveProductName(pciAddr, sysfsName string, sysfsErr error, smi *marketNameSource) string {
+	if sysfsErr == nil {
+		if name := normalizeProductName(sysfsName); name != "" {
+			return name
+		}
+	}
+	// These lines use klog (not glog) because only klog output reaches the plugin log.
+	reason := "empty"
+	if sysfsErr != nil {
+		reason = fmt.Sprintf("unreadable (%v)", sysfsErr)
+	}
+	name, err := smi.get(pciAddr)
+	if err != nil {
+		klog.Warningf("Could not determine product name for GPU %s: sysfs product_name is %s and AMD SMI market name lookup failed: %v", pciAddr, reason, err)
+		return ""
+	}
+	klog.Infof("sysfs product_name for GPU %s is %s, using AMD SMI market name %q", pciAddr, reason, name)
+	return normalizeProductName(name)
+}
 
 // GetDriverVersion reads the AMDGPU driver version from the amdgpu kernel
 // module. Reading /sys/module/amdgpu/version directly (rather than globbing
@@ -74,6 +139,9 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		glog.Warningf("amdgpu driver unavailable: %s", err)
 		return make(map[string]map[string]interface{})
 	}
+
+	// AMD SMI market names are fetched lazily, at most once for this pass.
+	smi := &marketNameSource{}
 
 	//ex: /sys/module/amdgpu/drivers/pci:amdgpu/0000:19:00.0
 	matches, _ := filepath.Glob("/sys/module/amdgpu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*")
@@ -142,14 +210,9 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		pciAddr := filepath.Base(path)
 
 		// Get product name
-		productName := ""
 		productNamePath := fmt.Sprintf("/sys/class/drm/card%d/device/product_name", card)
-		if b, err := os.ReadFile(productNamePath); err != nil {
-			glog.Warningf("Failed to read product name from %s: %s", productNamePath, err)
-		} else {
-			replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
-			productName = replacer.Replace(strings.TrimSpace(string(b)))
-		}
+		b, readErr := os.ReadFile(productNamePath)
+		productName := resolveProductName(pciAddr, string(b), readErr, smi)
 
 		sysfsDeviceID := GetDeviceID(fmt.Sprintf("card%d", card))
 
