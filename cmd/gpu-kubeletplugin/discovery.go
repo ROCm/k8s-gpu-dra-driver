@@ -74,6 +74,33 @@ func getMemoryBytes(gpuInfoMap map[string]interface{}, deviceType, pciAddr strin
 	return 0
 }
 
+// wholeGPUBaseline returns the whole-GPU SIMD units, CUs and VRAM for the
+// physical GPU keyed by parentKey. When the GPU is already in a partitioned
+// compute mode, its own KFD entry reports only one partition's share and each
+// amdgpu_xcp_* sub-partition entry (same "pciAddr" as the parent, different map
+// key) reports its own share; the shares sum to the whole-GPU figure. In SPX
+// there are no sub-partition entries and the parent's values are returned as-is.
+func wholeGPUBaseline(allAMDGPUs map[string]map[string]interface{}, parentKey string) (simdUnits, computeUnits int, memoryBytes uint64) {
+	parent := allAMDGPUs[parentKey]
+	simdUnits, computeUnits = extractTopologyInfo(parent)
+	memoryBytes = getMemoryBytes(parent, "device", parentKey)
+	for key, entry := range allAMDGPUs {
+		if key == parentKey {
+			continue
+		}
+		if entryPciAddr, ok := entry["pciAddr"].(string); !ok || entryPciAddr != parentKey {
+			continue
+		}
+		simd, cu := extractTopologyInfo(entry)
+		simdUnits += simd
+		computeUnits += cu
+		if vram, ok := entry["vramBytes"].(uint64); ok {
+			memoryBytes += vram
+		}
+	}
+	return simdUnits, computeUnits, memoryBytes
+}
+
 type topologyAttrs struct {
 	pcieRoot deviceattribute.DeviceAttribute
 	pciBusID deviceattribute.DeviceAttribute
@@ -191,6 +218,11 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 		totalMemory := getMemoryBytes(gpuInfoMap, "device", pciAddr)
 
 		if enableSyntheticPartition {
+			// The driver may start while the GPU is already partitioned, in which case
+			// the parent entry holds a single partition's share. Rebuild the whole-GPU
+			// baseline so the per-partition division below is not applied twice.
+			simdUnits, computeUnits, totalMemory = wholeGPUBaseline(allAMDGPUs, pciAddr)
+
 			// Record PCI address for this GPU index (needed for amd-smi targeting)
 			gpuPCIAddresses[gpuIndex] = pciAddr
 

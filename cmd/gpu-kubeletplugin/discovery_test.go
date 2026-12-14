@@ -81,3 +81,53 @@ func TestGetMemoryBytes(t *testing.T) {
 	assert.Equal(t, uint64(0), getMemoryBytes(map[string]interface{}{}, "device", "0000:00:00.0"))
 	assert.Equal(t, uint64(0), getMemoryBytes(map[string]interface{}{"vramBytes": uint64(0)}, "partition", "0000:00:00.0"))
 }
+
+func TestWholeGPUBaseline(t *testing.T) {
+	const parent = "0000:19:00.0"
+	const other = "0000:3b:00.0"
+	entry := func(pci string, simd, cu int, vram uint64) map[string]interface{} {
+		return map[string]interface{}{"pciAddr": pci, "simdCount": simd, "cuCount": cu, "vramBytes": vram}
+	}
+	const whole = uint64(309220868096)
+
+	t.Run("SPX single entry is unchanged", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{
+			parent: entry(parent, 1024, 256, whole),
+			other:  entry(other, 1024, 256, whole),
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, whole, mem)
+	})
+
+	t.Run("already CPX sums parent and sub-partitions", func(t *testing.T) {
+		share := whole / 8
+		gpus := map[string]map[string]interface{}{
+			parent: entry(parent, 128, 32, share),
+			other:  entry(other, 1024, 256, whole),
+		}
+		for i := 1; i < 8; i++ {
+			gpus["/sys/devices/platform/amdgpu_xcp_"+string(rune('0'+i))] = entry(parent, 128, 32, share)
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, whole, mem)
+		// Per-partition values match the SPX case.
+		assert.Equal(t, 128, simd/8)
+		assert.Equal(t, whole/8, mem/8)
+	})
+
+	t.Run("unequal shares sum to the total", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{
+			parent:      entry(parent, 512, 128, whole/2+4*1024*1024),
+			"xcp_1":     entry(parent, 512, 128, whole/2-4*1024*1024),
+			"unrelated": entry(other, 1024, 256, whole),
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, whole, mem)
+	})
+}
