@@ -292,6 +292,13 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 
 			// Generate virtual partition devices for each valid compute+memory combination
 			for _, cfg := range consts.ValidPartitionConfigs {
+				// CPX creates one partition per XCC. Older kernels may omit
+				// num_xcc, in which case keep the existing default.
+				if cfg.Compute == consts.ComputePartitionCPX {
+					if count, ok := gpuInfoMap["numXCC"].(int); ok && count > 0 {
+						cfg.PartitionCount = count
+					}
+				}
 				apDevice := &SyntheticPartitionDevice{
 					GPUIndex:         gpuIndex,
 					ComputePartition: cfg.Compute,
