@@ -53,6 +53,10 @@ func IsReloadInProgress(err error) bool {
 // before giving up and returning a hard error (which triggers rollback).
 const kmmReloadDeadline = 10 * time.Minute
 
+// reinitAMDSMI re-initialises libamd_smi after a driver reload. It is a variable
+// so tests can observe and fail it without the real library.
+var reinitAMDSMI = amdsmi.Reinit
+
 // PartitionState tracks the active partition state for all GPUs on the node.
 // It manages compute mode per GPU and memory mode per node, and coordinates
 // libamd_smi calls for GPU reconfiguration.
@@ -111,6 +115,15 @@ type PartitionState struct {
 	// checkpointed so a restart mid-reload resumes polling instead of re-triggering.
 	// nil when no reload is in flight.
 	memoryReload *MemoryReloadMarker
+
+	// amdsmiReinitPending is set when a driver reload has been attempted and AMD
+	// SMI has not been re-initialised since, so its handles predate the reload. It
+	// is deliberately not checkpointed: it is derived from the checkpointed reload
+	// marker instead. A restart with no reload in flight needs nothing, since the
+	// startup amdsmi.Init is already fresh. A restart mid-reload may have run that
+	// Init before the (out-of-band) reload finished, so RecoverFromCheckpoint sets
+	// this whenever it restores a marker.
+	amdsmiReinitPending bool
 
 	// reservedClaims tracks which claim UIDs currently hold a reservation, so that
 	// re-driving Prepare for the same claim (as kubelet does on every retry while
@@ -427,6 +440,13 @@ func (ps *PartitionState) ApplyPartition(deviceName string) error {
 		return fmt.Errorf("error parsing device name for partition apply: %v", err)
 	}
 
+	// Retry a re-initialisation that failed after an earlier reload, before any
+	// amdsmi.Set* call below. Skipped while a reload is in flight: pollMemoryReload
+	// attempts it once that reload has finished.
+	if ps.memoryReload == nil {
+		ps.reinitAMDSMILocked()
+	}
+
 	// Phase A — memory partition (node-wide, requires a driver reload). This MUST
 	// run BEFORE the compute partition: the reload has to happen over the clean
 	// top-level GPU topology. If compute is set first, the target GPU splits into
@@ -496,13 +516,20 @@ func (ps *PartitionState) ApplyPartition(deviceName string) error {
 // a mode that never converges.
 //
 // Either way the marker is set only once the reload has been triggered (or
-// completed), and callers poll sysfs for convergence.
+// completed), and callers poll sysfs for convergence. AMD SMI re-initialisation
+// is marked pending as soon as a reload is attempted, even if it then fails,
+// because a failed attempt may already have unloaded the driver; with no marker
+// set, the next ApplyPartition retries it.
 func (ps *PartitionState) triggerMemoryReload(memoryMode string) error {
 	if ps.kmmEnabled {
 		if ps.recoverer == nil {
 			return fmt.Errorf("KMM enabled but no recoverer configured; cannot reload driver for memory mode %q", memoryMode)
 		}
 		klog.Infof("Triggering KMM-managed driver reload for memory mode %q", memoryMode)
+		// Stale from the moment the reload is attempted, not only once it succeeds:
+		// TriggerReload can unload the module and then fail to delete the
+		// NodeModulesConfig.
+		ps.amdsmiReinitPending = true
 		// TriggerReload bounds its own execution (modprobe + API delete) internally;
 		// context.Background() is deliberate here, not a placeholder.
 		if err := ps.recoverer.TriggerReload(context.Background()); err != nil {
@@ -515,12 +542,31 @@ func (ps *PartitionState) triggerMemoryReload(memoryMode string) error {
 		// and lets a failed reload masquerade as one still converging until the
 		// deadline expires.
 		klog.Infof("Reloading inbox amdgpu driver for memory mode %q", memoryMode)
+		// Stale from the moment the reload is attempted: the second modprobe can
+		// fail or time out after the first already unloaded the module.
+		ps.amdsmiReinitPending = true
 		if err := kmm.ReloadInboxDriver(context.TODO()); err != nil {
 			return fmt.Errorf("failed to reload inbox amdgpu driver for memory mode %q: %v", memoryMode, err)
 		}
 	}
 	ps.memoryReload = &MemoryReloadMarker{Mode: memoryMode, TriggeredAtUnix: time.Now().Unix()}
 	return errReloadInProgress
+}
+
+// reinitAMDSMILocked re-initialises AMD SMI if a reload left it stale. A failure
+// never fails the caller: it is logged and the pending flag is kept so the next
+// ApplyPartition retries, and meanwhile the Set* calls see an uninitialised
+// library and take their sysfs fallback. Callers must hold ps.mu.
+func (ps *PartitionState) reinitAMDSMILocked() {
+	if !ps.amdsmiReinitPending {
+		return
+	}
+	if err := reinitAMDSMI(ps.gpuPCIAddresses); err != nil {
+		klog.Warningf("Failed to re-initialize AMD SMI after driver reload, will retry on next partition apply (sysfs fallback in the meantime): %v", err)
+		return
+	}
+	klog.Infof("Re-initialized AMD SMI after driver reload")
+	ps.amdsmiReinitPending = false
 }
 
 // pollMemoryReload is entered on a retry while a reload marker exists. It reports
@@ -535,11 +581,14 @@ func (ps *PartitionState) pollMemoryReload(memoryMode string) error {
 	if ps.memoryConvergedLocked(memoryMode) {
 		klog.Infof("Driver reload converged: all GPUs now in memory mode %q", memoryMode)
 		ps.memoryReload = nil
+		ps.reinitAMDSMILocked()
 		return nil
 	}
 	elapsed := time.Since(time.Unix(ps.memoryReload.TriggeredAtUnix, 0))
 	if elapsed > kmmReloadDeadline {
 		ps.memoryReload = nil
+		// The driver state is unknown, but a fresh init is still the right thing.
+		ps.reinitAMDSMILocked()
 		return fmt.Errorf("driver reload for memory mode %q did not converge within %v", memoryMode, kmmReloadDeadline)
 	}
 	klog.Infof("Driver reload for memory mode %q still converging (%v elapsed), waiting for kubelet retry", memoryMode, elapsed.Round(time.Second))
@@ -663,6 +712,9 @@ func (ps *PartitionState) RecoverFromCheckpoint(activeMemoryMode string, gpuComp
 	if memoryReload != nil {
 		m := *memoryReload
 		ps.memoryReload = &m
+		// The startup amdsmi.Init may predate the end of this reload, so
+		// re-initialise once it is no longer in flight.
+		ps.amdsmiReinitPending = true
 	}
 
 	if gpuComputeModes != nil {
