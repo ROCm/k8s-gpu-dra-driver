@@ -872,6 +872,12 @@ func (s *DeviceState) unprepareDevices(claimUID string, devices PreparedDevices)
 		if !exists {
 			continue
 		}
+		// After a reboot the name can belong to another GPU, which this claim
+		// must not touch; the GPU it held was reset by the reboot.
+		if device.PCIAddress != "" && allocDev.GetPCIAddress() != device.PCIAddress {
+			klog.Infof("Skipping teardown of %s for claim %s: it was the GPU at %s and is now %s", device.DeviceName, claimUID, device.PCIAddress, allocDev.GetPCIAddress())
+			continue
+		}
 		if allocDev.Type() == consts.VfioDeviceType && allocDev.Vfio != nil {
 			if err := s.returnToOriginalDriver(allocDev.Vfio); err != nil {
 				errs = append(errs, fmt.Errorf("failed to unconfigure VFIO device %s: %w", device.DeviceName, err))

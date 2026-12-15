@@ -883,6 +883,37 @@ func TestPrepare_VfioClaimFromEarlierBootIsConfiguredAgain(t *testing.T) {
 	}
 }
 
+// After a reboot, a claim from the earlier boot can name a device that is now
+// another GPU, here one converted to VFIO for another claim. Unprepare must
+// release the claim without rebinding that GPU.
+func TestUnprepare_ClaimFromEarlierBootLeavesRenamedDeviceAlone(t *testing.T) {
+	enableVFIOPassthrough(t)
+	state, root, _ := newLifecycleState(t, true, allVfioNodes...)
+	state.bootID = thisBoot
+	_, err := state.Prepare(vfioClaim("gpu-0-128", `{"backendPolicy":"RequireIommuFD"}`))
+	require.NoError(t, err)
+	setPCIDriver(t, root, convertAddr, "vfio-pci")
+
+	cp := readCheckpoint(t, state)
+	cp.V1.PreparedClaims["claim-old"] = PreparedDevices{{
+		Device:     drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: "gpu-0-128"},
+		BootID:     earlierBoot,
+		PCIAddress: "0000:0c:00.0",
+	}}
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+
+	require.NoError(t, state.Unprepare("claim-old"))
+
+	bound, err := os.ReadFile(filepath.Join(root, "sys/bus/pci/drivers/amdgpu/bind"))
+	require.NoError(t, err)
+	assert.Empty(t, bound, "the other claim's GPU must stay on vfio-pci")
+	assert.Equal(t, consts.VfioDeviceType, state.allocatable["gpu-0-128"].Type())
+	assert.Contains(t, state.vfioConversions["claim-uid"], "gpu-0-128")
+	cp = readCheckpoint(t, state)
+	assert.NotContains(t, cp.V1.PreparedClaims, "claim-old")
+	assert.Contains(t, cp.V1.PreparedClaims, "claim-uid")
+}
+
 const thisBoot, earlierBoot = "boot-2", "boot-1"
 
 // newCheckpointedState returns a DeviceState in boot thisBoot with one GPU,
