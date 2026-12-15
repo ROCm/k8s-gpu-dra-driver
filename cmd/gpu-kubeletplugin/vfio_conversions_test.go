@@ -17,11 +17,13 @@ limitations under the License.
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/featuregates"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -270,6 +272,32 @@ func TestVfioConversions_RecoveredIntentOnOriginalDriverIsDiscarded(t *testing.T
 	assert.Nil(t, state.allocatable["gpu-0-128"].Vfio)
 	assert.Empty(t, state.vfioConversions)
 	assert.Empty(t, records)
+}
+
+// A recovered conversion is published for sharing again once rebound, as
+// discovery would publish it under the gate's current setting.
+func TestVfioConversions_RecoveredSharing(t *testing.T) {
+	enableVFIOPassthrough(t)
+	for _, gate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("WholeGPUSharing=%v", gate), func(t *testing.T) {
+			require.NoError(t, featuregates.FeatureGates().Set(fmt.Sprintf("WholeGPUSharing=%v", gate)))
+			t.Cleanup(func() { _ = featuregates.FeatureGates().Set("WholeGPUSharing=false") })
+			state, root, _ := newLifecycleState(t, true, allVfioNodes...)
+			setPCIDriver(t, root, convertAddr, "vfio-pci")
+			records := map[string]map[string]*VfioConversionRecord{
+				"claim-uid": {"gpu-0-128": {PCIAddress: convertAddr, CardIndex: 0, RenderIndex: 128, MemoryBytes: 16 << 30}},
+			}
+
+			state.recoverVfioConversions(records, deviceattribute.WithFSFromRoot(filepath.Join(root, "sys")))
+
+			dev := state.allocatable["gpu-0-128"]
+			require.NotNil(t, dev)
+			require.NotNil(t, dev.Vfio)
+			original := dev.Vfio.convertedFrom
+			assert.Equal(t, gate, original.AllowSharing)
+			assert.Equal(t, gate, original.GetDevice().AllowMultipleAllocations != nil)
+		})
+	}
 }
 
 // TestConvertedGPU_AdvertisedAsOriginal checks that a GPU converted to VFIO
