@@ -23,7 +23,7 @@ import (
 	"strings"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
-	"github.com/golang/glog"
+	klog "k8s.io/klog/v2"
 )
 
 var (
@@ -112,7 +112,7 @@ func GetPFMapping() (map[string][]PFInfo, error) {
 
 		iommuGroup, err := GetIOMMUGroup(pciAddr)
 		if err != nil {
-			glog.Warningf("Failed to get IOMMU group for %s: %v", pciAddr, err)
+			klog.Warningf("Failed to get IOMMU group for %s: %v", pciAddr, err)
 			continue
 		}
 
@@ -128,7 +128,7 @@ func GetPFMapping() (map[string][]PFInfo, error) {
 			ProductName: productName,
 			NumaNode:    numaNode,
 		})
-		glog.Infof("VFIO PF (pre-bound): %s IOMMU group: %s device: %s", pciAddr, iommuGroup, deviceID)
+		klog.Infof("VFIO PF (pre-bound): %s IOMMU group: %s device: %s", pciAddr, iommuGroup, deviceID)
 	}
 	return pfMap, nil
 }
@@ -211,7 +211,7 @@ func GetVFMapping() (map[string][]VFInfo, error) {
 				continue
 			}
 			if vfDriver != "" && vfDriver != consts.VFIODriverName {
-				glog.V(2).Infof("Skipping VF %s: bound to %s", vfAddr, vfDriver)
+				klog.V(2).Infof("Skipping VF %s: bound to %s", vfAddr, vfDriver)
 				continue
 			}
 
@@ -234,7 +234,7 @@ func GetVFMapping() (map[string][]VFInfo, error) {
 				NumaNode:         numaNode,
 			}
 			vfMap[iommuGroup] = append(vfMap[iommuGroup], vfInfo)
-			glog.Infof("VFIO VF: PF %s -> VF %s IOMMU group: %s", pfAddr, vfAddr, iommuGroup)
+			klog.Infof("VFIO VF: PF %s -> VF %s IOMMU group: %s", pfAddr, vfAddr, iommuGroup)
 		}
 	}
 	return vfMap, nil

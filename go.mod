@@ -3,7 +3,6 @@ module github.com/ROCm/k8s-gpu-dra-driver
 go 1.27.3
 
 require (
-	github.com/golang/glog v1.2.5
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.11.1
 	github.com/urfave/cli/v2 v2.25.3
