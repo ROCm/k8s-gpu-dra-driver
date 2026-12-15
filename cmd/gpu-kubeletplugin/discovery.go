@@ -74,6 +74,61 @@ func getMemoryBytes(gpuInfoMap map[string]interface{}, deviceType, pciAddr strin
 	return 0
 }
 
+// wholeGPUBaseline returns the whole-GPU SIMD units, CUs and VRAM for the
+// physical GPU keyed by parentKey. When the GPU is already in a partitioned
+// compute mode, its own KFD entry reports only one partition's share and each
+// amdgpu_xcp_* sub-partition entry (same "pciAddr" as the parent, different map
+// key) reports its own share; the shares sum to the whole-GPU figure. In SPX
+// there are no sub-partition entries and the parent's values are returned as-is.
+//
+// Each quantity is handled independently: if any contributing entry has it
+// unreadable (0), the sum would look valid but be short, so the baseline for
+// that quantity is 0, matching the driver's convention for unreadable VRAM.
+func wholeGPUBaseline(allAMDGPUs map[string]map[string]interface{}, parentKey string) (simdUnits, computeUnits int, memoryBytes uint64) {
+	parent := allAMDGPUs[parentKey]
+	simdUnits, computeUnits = extractTopologyInfo(parent)
+	memoryBytes = getMemoryBytes(parent, "device", parentKey)
+
+	subKeys := make([]string, 0)
+	for key, entry := range allAMDGPUs {
+		if key == parentKey {
+			continue
+		}
+		if entryPciAddr, ok := entry["pciAddr"].(string); ok && entryPciAddr == parentKey {
+			subKeys = append(subKeys, key)
+		}
+	}
+	if len(subKeys) == 0 {
+		return simdUnits, computeUnits, memoryBytes
+	}
+
+	simdBad, cuBad, memBad := simdUnits == 0, computeUnits == 0, memoryBytes == 0
+	for _, key := range subKeys {
+		entry := allAMDGPUs[key]
+		simd, cu := extractTopologyInfo(entry)
+		vram, _ := entry["vramBytes"].(uint64)
+		simdBad = simdBad || simd == 0
+		cuBad = cuBad || cu == 0
+		memBad = memBad || vram == 0
+		simdUnits += simd
+		computeUnits += cu
+		memoryBytes += vram
+	}
+	if simdBad {
+		klog.Warningf("SIMD count unreadable for GPU %s or one of its sub-partitions, reporting 0", parentKey)
+		simdUnits = 0
+	}
+	if cuBad {
+		klog.Warningf("CU count unreadable for GPU %s or one of its sub-partitions, reporting 0", parentKey)
+		computeUnits = 0
+	}
+	if memBad {
+		klog.Warningf("VRAM info unreadable for GPU %s or one of its sub-partitions, reporting 0", parentKey)
+		memoryBytes = 0
+	}
+	return simdUnits, computeUnits, memoryBytes
+}
+
 type topologyAttrs struct {
 	pcieRoot deviceattribute.DeviceAttribute
 	pciBusID deviceattribute.DeviceAttribute
@@ -123,6 +178,9 @@ func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topol
 	return topo, errors.Join(errs...)
 }
 
+// getAMDGPUs is the source of the discovered GPU map; tests replace it.
+var getAMDGPUs = amdgpu.GetAMDGPUs
+
 // enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
 //
 // When enableSyntheticPartition is false, it discovers physical GPUs and
@@ -137,7 +195,7 @@ func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topol
 // counter sets).
 func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevices, map[int]string, []int, error) {
 	alldevices := make(AllocatableDevices)
-	allAMDGPUs := amdgpu.GetAMDGPUs()
+	allAMDGPUs := getAMDGPUs()
 
 	// Sort PCI addresses for deterministic GPU index assignment
 	// (needed for synthetic-partition mode, but harmless in normal mode)
@@ -188,9 +246,14 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 
 		// Extract common topology information
 		simdUnits, computeUnits := extractTopologyInfo(gpuInfoMap)
-		totalMemory := getMemoryBytes(gpuInfoMap, "device", pciAddr)
 
 		if enableSyntheticPartition {
+			// The driver may start while the GPU is already partitioned, in which case
+			// the parent entry holds a single partition's share. Rebuild the whole-GPU
+			// baseline so the per-partition division below is not applied twice.
+			var totalMemory uint64
+			simdUnits, computeUnits, totalMemory = wholeGPUBaseline(allAMDGPUs, pciAddr)
+
 			// Record PCI address for this GPU index (needed for amd-smi targeting)
 			gpuPCIAddresses[gpuIndex] = pciAddr
 
