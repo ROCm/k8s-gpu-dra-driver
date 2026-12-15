@@ -162,13 +162,16 @@ This is the device a Strix Halo publishes with the gate on:
   each one to stay within its request.
 - A claim that requests no `memory` consumes all of it (the `default`, which
   is the GPU's memory rounded down to 256Mi), so it still gets the GPU to
-  itself, and prepare treats it as exclusive.
+  itself, and prepare treats it as exclusive. To use a GPU alone, don't set a
+  `memory` request.
 - Requests are rounded up to a multiple of 256Mi; a request below 256Mi,
-  including `0`, consumes 256Mi.
+  including `0`, consumes 256Mi. A request for the GPU's full `value` is
+  rounded up past it (65579952Ki becomes 64256Mi on a Strix Halo), so it can
+  never be allocated.
 - Compute is time-shared, not divided: a claim consumes no `computeUnits` or
   `simdUnits` unless it requests them, and requesting them only counts them.
 - A share can't be converted to VFIO. A claim with a `VfioDeviceConfig` must
-  consume all of the GPU's memory.
+  not set a `memory` request.
 - On an APU, `memory` is the GPU's local memory as KFD reports it: the GTT
   size when the BIOS carve-out is smaller than GTT (65579952Ki on a Strix Halo
   with a 512 MiB carve-out), otherwise the carve-out. That is the pool ROCm

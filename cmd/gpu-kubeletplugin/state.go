@@ -697,7 +697,7 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 				}
 				if !isVFIO {
 					if s.isGPUShare(&result) {
-						return nil, fmt.Errorf("device %s is shared with other claims and cannot be converted to VFIO; request all of its memory to use it alone", result.Device)
+						return nil, fmt.Errorf("device %s is shared with other claims and cannot be converted to VFIO; do not set a memory request to use it alone", result.Device)
 					}
 					if allocDev.AmdGpu != nil {
 						physfn := filepath.Join(amdgpu.PCIDevicePath, allocDev.AmdGpu.PCIAddress, "physfn")
