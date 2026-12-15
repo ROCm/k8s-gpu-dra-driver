@@ -394,7 +394,9 @@ func SetMemoryPartition(gpuIndex int, mode string) error {
 // and shut down again, so a later Init still performs a normal first-time init.
 // initMu is held throughout, so this cannot interleave with Init/Shutdown.
 //
-// Returns an error when AMD SMI cannot be initialized or enumerated.
+// Returns an error when AMD SMI cannot be initialized or enumerated. The returned
+// map can be partial (or empty) even when err is nil, so callers must not treat
+// it as complete.
 func MarketNames() (map[string]string, error) {
 	initMu.Lock()
 	defer initMu.Unlock()

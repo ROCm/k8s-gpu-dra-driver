@@ -104,55 +104,114 @@ func TestResolveProductName(t *testing.T) {
 			resetMarketNameCache()
 			t.Cleanup(resetMarketNameCache)
 			calls := stubMarketNames(t, tc.smi, tc.smiErr)
-			got := resolveProductName(addr, tc.sysfs, tc.sysfsErr)
+			got := resolveProductName(addr, tc.sysfs, tc.sysfsErr, &marketNameSource{})
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, tc.wantLookup, *calls > 0)
 		})
 	}
 }
 
-func TestResolveProductName_Cache(t *testing.T) {
-	names := map[string]string{
-		"0000:19:00.0": "AMD Instinct MI350P",
-		"0000:29:00.0": "AMD Instinct MI350P",
-		"0000:39:00.0": "AMD Instinct MI350P",
+// stubMarketNamesFunc replaces the AMD SMI lookup with fn and returns the call counter.
+func stubMarketNamesFunc(t *testing.T, fn func() (map[string]string, error)) *int {
+	t.Helper()
+	calls := 0
+	orig := marketNamesLookup
+	marketNamesLookup = func() (map[string]string, error) {
+		calls++
+		return fn()
 	}
+	t.Cleanup(func() { marketNamesLookup = orig })
+	return &calls
+}
+
+// pass simulates one GetAMDGPUs call: a fresh per-pass source resolving each GPU
+// that has an empty sysfs name.
+func pass(addrs ...string) map[string]string {
+	smi := &marketNameSource{}
+	out := make(map[string]string, len(addrs))
+	for _, a := range addrs {
+		out[a] = resolveProductName(a, "", nil, smi)
+	}
+	return out
+}
+
+func TestResolveProductName_Cache(t *testing.T) {
+	const a, b, c = "0000:19:00.0", "0000:29:00.0", "0000:39:00.0"
+	const name = "AMD Instinct MI350P"
+	const want = "AMD_Instinct_MI350P"
 	setup := func(t *testing.T) {
 		t.Helper()
 		resetMarketNameCache()
 		t.Cleanup(resetMarketNameCache)
 	}
 
-	t.Run("lookup runs once across several passes after a success", func(t *testing.T) {
+	t.Run("empty map with nil error is not pinned", func(t *testing.T) {
 		setup(t)
-		calls := stubMarketNames(t, names, nil)
-		for pass := 0; pass < 3; pass++ {
-			for addr := range names {
-				assert.Equal(t, "AMD_Instinct_MI350P", resolveProductName(addr, "", nil))
-			}
+		current := map[string]string{}
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) { return current, nil })
+		assert.Equal(t, map[string]string{a: ""}, pass(a))
+		current = map[string]string{a: name}
+		assert.Equal(t, map[string]string{a: want}, pass(a))
+		assert.Equal(t, 2, *calls)
+	})
+
+	t.Run("partial map caches what resolved and retries the rest", func(t *testing.T) {
+		setup(t)
+		current := map[string]string{a: name}
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) { return current, nil })
+		assert.Equal(t, map[string]string{a: want, b: ""}, pass(a, b))
+		assert.Equal(t, 1, *calls)
+
+		current = map[string]string{b: name} // A is no longer reported; it must come from cache
+		assert.Equal(t, map[string]string{a: want, b: want}, pass(a, b))
+		assert.Equal(t, 2, *calls)
+	})
+
+	t.Run("at most one lookup per pass when the lookup fails", func(t *testing.T) {
+		setup(t)
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) { return nil, fmt.Errorf("init failed") })
+		pass(a, b, c)
+		assert.Equal(t, 1, *calls)
+		pass(a, b, c)
+		assert.Equal(t, 2, *calls)
+	})
+
+	t.Run("at most one lookup per pass when the map is empty", func(t *testing.T) {
+		setup(t)
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) { return map[string]string{}, nil })
+		pass(a, b, c)
+		assert.Equal(t, 1, *calls)
+		pass(a, b, c)
+		assert.Equal(t, 2, *calls)
+	})
+
+	t.Run("once every GPU is cached further passes make no lookups", func(t *testing.T) {
+		setup(t)
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) {
+			return map[string]string{a: name, b: name, c: name}, nil
+		})
+		for i := 0; i < 3; i++ {
+			assert.Equal(t, map[string]string{a: want, b: want, c: want}, pass(a, b, c))
 		}
 		assert.Equal(t, 1, *calls)
 	})
 
-	t.Run("a failed fetch is retried on a later call", func(t *testing.T) {
+	t.Run("an empty entry never replaces a cached name", func(t *testing.T) {
 		setup(t)
-		calls := stubMarketNames(t, nil, fmt.Errorf("init failed"))
-		assert.Equal(t, "", resolveProductName("0000:19:00.0", "", nil))
-		assert.Equal(t, "", resolveProductName("0000:19:00.0", "", nil))
+		current := map[string]string{a: name}
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) { return current, nil })
+		pass(a)
+		current = map[string]string{a: "", b: name}
+		assert.Equal(t, map[string]string{a: want, b: want}, pass(a, b))
 		assert.Equal(t, 2, *calls)
-
-		// AMD SMI recovers: the next call fetches again and the success is cached.
-		calls2 := stubMarketNames(t, names, nil)
-		assert.Equal(t, "AMD_Instinct_MI350P", resolveProductName("0000:19:00.0", "", nil))
-		assert.Equal(t, "AMD_Instinct_MI350P", resolveProductName("0000:29:00.0", "", nil))
-		assert.Equal(t, 1, *calls2)
 	})
 
-	t.Run("all sysfs names populated never fetch", func(t *testing.T) {
+	t.Run("all sysfs names populated never look up", func(t *testing.T) {
 		setup(t)
-		calls := stubMarketNames(t, names, nil)
-		for addr := range names {
-			assert.Equal(t, "AMD_Instinct_MI350_OAM", resolveProductName(addr, "AMD Instinct MI350 OAM\n", nil))
+		calls := stubMarketNamesFunc(t, func() (map[string]string, error) { return map[string]string{a: name}, nil })
+		smi := &marketNameSource{}
+		for _, addr := range []string{a, b, c} {
+			assert.Equal(t, "AMD_Instinct_MI350_OAM", resolveProductName(addr, "AMD Instinct MI350 OAM\n", nil, smi))
 		}
 		assert.Equal(t, 0, *calls)
 	})

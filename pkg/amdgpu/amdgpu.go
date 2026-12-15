@@ -38,14 +38,15 @@ import (
 // address. It is a variable so tests can stub the cgo layer.
 var marketNamesLookup = amdsmi.MarketNames
 
-// marketNameCache holds AMD SMI market names for the life of the process: names
-// do not change at runtime, and GetAMDGPUs runs on every auto-partition Prepare.
-// Only a successful fetch is cached, so an early AMD SMI failure is retried on
-// the next call rather than pinned until restart. The logged* sets make the
-// per-GPU log lines fire once per process (a failed lookup is still retried).
+// marketNameCache holds the AMD SMI market names that have actually been
+// resolved (lower-case PCI address -> name) for the life of the process: names do
+// not change at runtime, and GetAMDGPUs runs on every auto-partition Prepare. A
+// GPU absent from the cache is a miss that a later pass retries; an empty or
+// partial lookup result is never treated as complete. The logged* sets make the
+// per-GPU log lines fire once per process.
 var marketNameCache struct {
 	mu         sync.Mutex
-	names      map[string]string // nil until a fetch succeeds
+	names      map[string]string
 	loggedInfo map[string]bool
 	loggedWarn map[string]bool
 }
@@ -59,25 +60,51 @@ func resetMarketNameCache() {
 	marketNameCache.loggedWarn = nil
 }
 
-// marketNameFor returns the AMD SMI market name for pciAddr, fetching the full
-// map if no fetch has succeeded yet. first reports whether this is the first
-// call that resolved (or failed to resolve) this GPU, for log-once behaviour.
-func marketNameFor(pciAddr string) (name string, first bool, err error) {
+// marketNameSource is the per-discovery-pass front of marketNameCache. It
+// remembers that a lookup was already attempted in this pass, so a pass does at
+// most one AMD SMI lookup however many GPUs miss the cache. Create one per
+// GetAMDGPUs call; it is not shared across passes.
+type marketNameSource struct {
+	attempted bool
+	lastErr   error
+}
+
+// get returns the AMD SMI market name for pciAddr. A cache hit makes no lookup.
+// On a miss it does one lookup per pass and merges any non-empty names into the
+// cache; later misses in the same pass are answered without another lookup.
+// first reports whether this is the first time this GPU was resolved (or, on
+// error, failed to resolve) in this process, for log-once behaviour.
+func (m *marketNameSource) get(pciAddr string) (name string, first bool, err error) {
 	c := &marketNameCache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.names == nil {
-		names, err := marketNamesLookup()
-		if err != nil {
-			return "", markOnce(&c.loggedWarn, pciAddr), err
+	key := strings.ToLower(pciAddr)
+	if n := c.names[key]; n != "" {
+		return n, markOnce(&c.loggedInfo, key), nil
+	}
+	if !m.attempted {
+		m.attempted = true
+		names, lerr := marketNamesLookup()
+		m.lastErr = lerr
+		if lerr == nil {
+			if c.names == nil {
+				c.names = make(map[string]string, len(names))
+			}
+			for addr, n := range names {
+				if n != "" {
+					c.names[strings.ToLower(addr)] = n
+				}
+			}
 		}
-		c.names = names
 	}
-	name = c.names[strings.ToLower(pciAddr)]
-	if name == "" {
-		return "", markOnce(&c.loggedWarn, pciAddr), fmt.Errorf("AMD SMI reported no market name for %s", pciAddr)
+	if n := c.names[key]; n != "" {
+		return n, markOnce(&c.loggedInfo, key), nil
 	}
-	return name, markOnce(&c.loggedInfo, pciAddr), nil
+	err = m.lastErr
+	if err == nil {
+		err = fmt.Errorf("AMD SMI reported no market name for %s", pciAddr)
+	}
+	return "", markOnce(&c.loggedWarn, key), err
 }
 
 // markOnce records key in set and reports whether it was newly added.
@@ -105,10 +132,11 @@ func normalizeProductName(name string) string {
 // the raw content of the sysfs product_name file and sysfsErr the error from
 // reading it (nil when the read succeeded). sysfs is the primary source. Some
 // GPUs (e.g. MI350P) expose an empty product_name, so when it is missing or empty
-// the cached AMD SMI market name is used. A warning naming the GPU is logged
+// the AMD SMI market name (cached per process, at most one lookup per pass via
+// smi) is used. A warning naming the GPU is logged
 // (once per GPU per process) only when both sources fail, in which case "" is
 // returned.
-func resolveProductName(pciAddr, sysfsName string, sysfsErr error) string {
+func resolveProductName(pciAddr, sysfsName string, sysfsErr error, smi *marketNameSource) string {
 	if sysfsErr == nil {
 		if name := normalizeProductName(sysfsName); name != "" {
 			return name
@@ -118,7 +146,7 @@ func resolveProductName(pciAddr, sysfsName string, sysfsErr error) string {
 	if sysfsErr != nil {
 		reason = fmt.Sprintf("unreadable (%v)", sysfsErr)
 	}
-	name, first, err := marketNameFor(pciAddr)
+	name, first, err := smi.get(pciAddr)
 	if err != nil {
 		if first {
 			klog.Warningf("Could not determine product name for GPU %s: sysfs product_name is %s and AMD SMI market name lookup failed: %v", pciAddr, reason, err)
@@ -174,6 +202,9 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		klog.Warningf("amdgpu driver unavailable: %s", err)
 		return make(map[string]map[string]interface{})
 	}
+
+	// One AMD SMI lookup at most for this discovery pass.
+	smi := &marketNameSource{}
 
 	//ex: /sys/module/amdgpu/drivers/pci:amdgpu/0000:19:00.0
 	matches, _ := filepath.Glob("/sys/module/amdgpu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*")
@@ -244,7 +275,7 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		// Get product name
 		productNamePath := fmt.Sprintf("/sys/class/drm/card%d/device/product_name", card)
 		b, readErr := os.ReadFile(productNamePath)
-		productName := resolveProductName(pciAddr, string(b), readErr)
+		productName := resolveProductName(pciAddr, string(b), readErr, smi)
 
 		sysfsDeviceID := GetDeviceID(fmt.Sprintf("card%d", card))
 
