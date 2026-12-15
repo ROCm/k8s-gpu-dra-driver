@@ -133,7 +133,6 @@ type topologyAttrs struct {
 	pcieRoot deviceattribute.DeviceAttribute
 	pciBusID deviceattribute.DeviceAttribute
 	numaNode deviceattribute.DeviceAttribute
-	pciAddr  string
 }
 
 func numaAttributeForm(listEnabled bool) deviceattribute.AttributeForm {
@@ -148,7 +147,7 @@ func configuredNUMAAttributeForm() deviceattribute.AttributeForm {
 }
 
 func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topologyAttrs, error) {
-	topo := topologyAttrs{pciAddr: pciAddr}
+	var topo topologyAttrs
 	var errs []error
 
 	pcieRootAttr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pciAddr, mods...)
@@ -181,29 +180,20 @@ func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topol
 // getAMDGPUs is the source of the discovered GPU map; tests replace it.
 var getAMDGPUs = amdgpu.GetAMDGPUs
 
-// enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
-//
-// When enableSyntheticPartition is false, it discovers physical GPUs and
-// partitions as-is (normal mode). The extra return values (gpuPCIAddresses,
-// partitionableGPUs) are nil/empty.
-//
-// When enableSyntheticPartition is true, it generates virtual synthetic-partition
-// devices for each valid compute+memory partition combination on partitionable
-// GPUs, while non-partitionable GPUs are advertised as normal full GPUs. It
-// also returns a map from GPU index to PCI address (for amd-smi targeting) and
-// the list of GPU indices that support partitioning (for building shared
-// counter sets).
-func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevices, map[int]string, []int, error) {
+// enumerateAMDGPUs builds devices from the DRM and KFD entries returned by GetAMDGPUs.
+func enumerateAMDGPUs(
+	allAMDGPUs map[string]map[string]interface{},
+	enableSyntheticPartition bool,
+	mods ...deviceattribute.MachineModifier,
+) (AllocatableDevices, map[int]string, []int) {
 	alldevices := make(AllocatableDevices)
-	allAMDGPUs := getAMDGPUs()
 
-	// Sort PCI addresses for deterministic GPU index assignment
-	// (needed for synthetic-partition mode, but harmless in normal mode)
-	pciAddrs := make([]string, 0, len(allAMDGPUs))
-	for pciAddr := range allAMDGPUs {
-		pciAddrs = append(pciAddrs, pciAddr)
+	// Keep GPU index assignment deterministic in synthetic-partition mode.
+	keys := make([]string, 0, len(allAMDGPUs))
+	for key := range allAMDGPUs {
+		keys = append(keys, key)
 	}
-	sort.Strings(pciAddrs)
+	sort.Strings(keys)
 
 	var gpuPCIAddresses map[int]string
 	var partitionableGPUs []int
@@ -213,32 +203,25 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 		gpuPCIAddresses = make(map[int]string)
 	}
 
-	for _, pciAddr := range pciAddrs {
-		gpuInfoMap := allAMDGPUs[pciAddr]
+	for _, key := range keys {
+		gpuInfoMap := allAMDGPUs[key]
+		// XCP partitions have platform keys (amdgpu_xcp_N) but share the
+		// physical GPU's PCI address for all topology lookups.
+		pciAddr := gpuInfoMap["pciAddr"].(string)
 
-		// In synthetic-partition mode the driver owns partitioning and advertises
-		// from the physical-GPU baseline. When a GPU is already partitioned (CPX/DPX),
-		// amdgpu exposes each compute sub-partition as its own KFD entry (keyed by an
-		// amdgpu_xcp_* platform path whose pciAddr points at the parent). Counting
-		// those as separate GPUs multiplies the advertised device count and overruns
-		// the ResourceSlice limits (max 64 devices / 8 shared counters). Skip such
-		// sub-partition entries: a physical GPU's map key equals its own pciAddr,
-		// whereas a sub-partition's key (amdgpu_xcp_N) does not.
-		if enableSyntheticPartition {
-			if entryPciAddr, ok := gpuInfoMap["pciAddr"].(string); ok && entryPciAddr != pciAddr {
-				klog.Infof("Skipping sub-partition entry %q (parent GPU %s) for synthetic-partition discovery", pciAddr, entryPciAddr)
-				continue
-			}
+		// Synthetic partitions are generated once per physical GPU.
+		if enableSyntheticPartition && key != pciAddr {
+			klog.Infof("Skipping sub-partition entry %q (parent GPU %s) for synthetic-partition discovery", key, pciAddr)
+			continue
 		}
 
-		topo, err := getPcieInfo(pciAddr)
+		topo, err := getPcieInfo(pciAddr, mods...)
 		if err != nil {
 			klog.Warning(err.Error())
 		}
 		pcieRootAttr := topo.pcieRoot
 		pciBusIDAttr := topo.pciBusID
 		numaNodeAttr := topo.numaNode
-		pciAddrFromMap := topo.pciAddr
 
 		// Check compute partition type to determine device type
 		computePartitionType := gpuInfoMap["computePartitionType"].(string)
@@ -360,7 +343,7 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 
 				// Create parent GPU info
 				parentGpuInfo := &AmdGpuInfo{
-					PCIAddress:    pciAddrFromMap,
+					PCIAddress:    pciAddr,
 					KFDID:         gpuInfoMap["kfdID"].(string),
 					DeviceID:      gpuInfoMap["deviceID"].(string),
 					GfxTarget:     gfxTarget,
@@ -396,6 +379,24 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 			}
 		}
 	}
+
+	return alldevices, gpuPCIAddresses, partitionableGPUs
+}
+
+// enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
+//
+// When enableSyntheticPartition is false, it discovers physical GPUs and
+// partitions as-is (normal mode). The extra return values (gpuPCIAddresses,
+// partitionableGPUs) are nil/empty.
+//
+// When enableSyntheticPartition is true, it generates virtual synthetic-partition
+// devices for each valid compute+memory partition combination on partitionable
+// GPUs, while non-partitionable GPUs are advertised as normal full GPUs. It
+// also returns a map from GPU index to PCI address (for amd-smi targeting) and
+// the list of GPU indices that support partitioning (for building shared
+// counter sets).
+func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevices, map[int]string, []int, error) {
+	alldevices, gpuPCIAddresses, partitionableGPUs := enumerateAMDGPUs(getAMDGPUs(), enableSyntheticPartition)
 
 	// Discover VFIO passthrough devices:
 	// - PFs already bound to vfio-pci by the GPU Operator (pf-passthrough mode)
