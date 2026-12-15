@@ -292,9 +292,10 @@ only valid request value; each allocation consumes one partition's worth. For
 SPX (1 partition) there is no `requestPolicy` and `value` is the whole GPU.
 
 Per-partition memory is estimated as whole-GPU VRAM divided by the partition
-count. In NPS1 this matches what the kernel reports. In NPS2 the two memory
-domains are not equal in size, so the kernel's per-partition figures can differ
-slightly from the estimate (measured on MI350X: 8 MiB in DPX, 2 MiB in CPX).
+count. In NPS1 this matches what the kernel reports. In NPS2 and NPS4 the memory
+domains are not guaranteed to be equal in size, so the kernel's per-partition
+figure can differ from the estimate by a few MiB (measured 8 MiB for `dpx-nps2`
+on MI350X).
 
 To select by per-partition size, request the amount in `capacity.requests`
 on the claim. The request is checked against each device's `requestPolicy`: it
