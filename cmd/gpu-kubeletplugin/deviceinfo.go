@@ -107,15 +107,23 @@ func (d *AmdGpuInfo) GetDevice() resourceapi.Device {
 	if d.AllowSharing {
 		// A claim that requests no memory consumes all of it, so it gets the GPU
 		// to itself as without sharing. Compute is time-shared, not divided, so a
-		// claim consumes no computeUnits or simdUnits unless it asks.
-		step := resource.NewQuantity(consts.SharedMemoryStep, resource.BinarySI)
-		zero := resource.NewQuantity(0, resource.DecimalSI)
+		// claim consumes no computeUnits or simdUnits unless it asks. Each field
+		// gets its own Quantity: Quantity.String caches into its receiver.
 		memory.RequestPolicy = &resourceapi.CapacityRequestPolicy{
-			Default:    resource.NewQuantity(d.SharedMemoryBytes(), resource.BinarySI),
-			ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: step, Step: step},
+			Default: resource.NewQuantity(d.SharedMemoryBytes(), resource.BinarySI),
+			ValidRange: &resourceapi.CapacityRequestPolicyRange{
+				Min:  resource.NewQuantity(consts.SharedMemoryStep, resource.BinarySI),
+				Step: resource.NewQuantity(consts.SharedMemoryStep, resource.BinarySI),
+			},
 		}
-		computeUnits.RequestPolicy = &resourceapi.CapacityRequestPolicy{Default: zero, ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: zero}}
-		simdUnits.RequestPolicy = &resourceapi.CapacityRequestPolicy{Default: zero, ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: zero}}
+		computeUnits.RequestPolicy = &resourceapi.CapacityRequestPolicy{
+			Default:    resource.NewQuantity(0, resource.DecimalSI),
+			ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: resource.NewQuantity(0, resource.DecimalSI)},
+		}
+		simdUnits.RequestPolicy = &resourceapi.CapacityRequestPolicy{
+			Default:    resource.NewQuantity(0, resource.DecimalSI),
+			ValidRange: &resourceapi.CapacityRequestPolicyRange{Min: resource.NewQuantity(0, resource.DecimalSI)},
+		}
 		device.AllowMultipleAllocations = ptr.To(true)
 	}
 	device.Capacity = map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{

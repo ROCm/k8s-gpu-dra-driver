@@ -33,6 +33,7 @@ limitations under the License.
 package main
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1232,6 +1233,33 @@ func TestAmdGpuInfo_GetDevice_SharingOn(t *testing.T) {
 	computeUnits, simdUnits := d.Capacity["computeUnits"].Value, d.Capacity["simdUnits"].Value
 	require.Equal(t, int64(40), computeUnits.Value())
 	require.Equal(t, int64(80), simdUnits.Value())
+}
+
+// Quantity.String caches into its receiver, so a Quantity shared by two policy
+// fields races when they are formatted concurrently (caught by go test -race).
+func TestAmdGpuInfo_GetDevice_SharingOnDistinctQuantities(t *testing.T) {
+	d := newSharingTestGPU(true, 16<<30).GetDevice()
+
+	var quantities []*resource.Quantity
+	for _, name := range []resourceapi.QualifiedName{"memory", "computeUnits", "simdUnits"} {
+		policy := d.Capacity[name].RequestPolicy
+		quantities = append(quantities, policy.Default, policy.ValidRange.Min)
+		if policy.ValidRange.Step != nil {
+			quantities = append(quantities, policy.ValidRange.Step)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for _, q := range quantities {
+		wg.Go(func() { _ = q.String() })
+	}
+	wg.Wait()
+
+	seen := make(map[*resource.Quantity]bool)
+	for _, q := range quantities {
+		seen[q] = true
+	}
+	require.Len(t, seen, len(quantities), "two policy fields share a Quantity")
 }
 
 func TestShareable(t *testing.T) {
