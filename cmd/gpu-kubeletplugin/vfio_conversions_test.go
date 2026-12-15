@@ -68,6 +68,21 @@ func assertPublished(t *testing.T, allocatable AllocatableDevices, want map[stri
 	assert.Equal(t, want, got)
 }
 
+// publishedGfxTarget returns the gfxTarget attribute the ResourceSlice carries for name.
+func publishedGfxTarget(t *testing.T, allocatable AllocatableDevices, name string) string {
+	t.Helper()
+	for _, d := range resourceSliceDevices(allocatable) {
+		if d.Name == name {
+			attr, ok := d.Attributes["gfxTarget"]
+			require.True(t, ok, "%s publishes no gfxTarget", name)
+			require.NotNil(t, attr.StringValue)
+			return *attr.StringValue
+		}
+	}
+	t.Fatalf("%s is not published", name)
+	return ""
+}
+
 func readCheckpoint(t *testing.T, state *DeviceState) *Checkpoint {
 	t.Helper()
 	cp := newCheckpoint()
@@ -193,10 +208,12 @@ func TestVfioConversions_RecoveredAfterRestart(t *testing.T) {
 	enableVFIOPassthrough(t)
 	state, root, _ := newLifecycleState(t, true, allVfioNodes...)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "sys/bus/pci/devices", convertAddr, "numa_node"), []byte("7\n"), 0644))
+	state.allocatable["gpu-0-128"].AmdGpu.GfxTarget = "gfx942"
 	_, err := state.Prepare(vfioClaim("gpu-0-128", `{"backendPolicy":"RequireIommuFD"}`))
 	require.NoError(t, err)
 	cp := readCheckpoint(t, state)
 	require.Contains(t, cp.V1.VfioConversions["claim-uid"], "gpu-0-128")
+	assert.Equal(t, "gfx942", cp.V1.VfioConversions["claim-uid"]["gpu-0-128"].GfxTarget)
 
 	// Restart: fresh in-memory state over the same checkpoint and CDI dir,
 	// with discovery's view of a GPU that is now bound to vfio-pci.
@@ -223,6 +240,7 @@ func TestVfioConversions_RecoveredAfterRestart(t *testing.T) {
 	require.NotNil(t, dev.Vfio.convertedFrom.numaNodeAttr.Value.IntValue)
 	assert.Equal(t, int64(7), *dev.Vfio.convertedFrom.numaNodeAttr.Value.IntValue)
 	assertPublished(t, restarted.allocatable, map[string]string{"gpu-0-128": consts.AmdGpuDeviceType})
+	assert.Equal(t, "gfx942", publishedGfxTarget(t, restarted.allocatable, "gpu-0-128"))
 
 	require.NoError(t, restarted.Unprepare("claim-uid"))
 	bound, err := os.ReadFile(filepath.Join(root, "sys/bus/pci/drivers/amdgpu/bind"))
@@ -230,6 +248,7 @@ func TestVfioConversions_RecoveredAfterRestart(t *testing.T) {
 	assert.Equal(t, convertAddr, string(bound), "GPU should be rebound to amdgpu")
 	assertRestoredGPU(t, restarted, "gpu-0-128")
 	assert.Equal(t, 128, restarted.allocatable["gpu-0-128"].AmdGpu.renderIndex)
+	assert.Equal(t, "gfx942", publishedGfxTarget(t, restarted.allocatable, "gpu-0-128"))
 	assert.Empty(t, readCheckpoint(t, restarted).V1.VfioConversions)
 }
 

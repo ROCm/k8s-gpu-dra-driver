@@ -79,6 +79,7 @@ type VfioConversionRecord struct {
 	RenderIndex      int    `json:"renderIndex"`
 	KFDID            string `json:"kfdID,omitempty"`
 	DeviceID         string `json:"deviceID,omitempty"`
+	GfxTarget        string `json:"gfxTarget,omitempty"`
 	DriverVersion    string `json:"driverVersion,omitempty"`
 	PartitionProfile string `json:"partitionProfile,omitempty"`
 	ProductName      string `json:"productName,omitempty"`
