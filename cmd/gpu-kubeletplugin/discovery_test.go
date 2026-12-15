@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/featuregates"
 )
 
@@ -80,4 +82,148 @@ func TestGetMemoryBytes(t *testing.T) {
 	// Unreadable VRAM reports 0 instead of a fabricated capacity.
 	assert.Equal(t, uint64(0), getMemoryBytes(map[string]interface{}{}, "device", "0000:00:00.0"))
 	assert.Equal(t, uint64(0), getMemoryBytes(map[string]interface{}{"vramBytes": uint64(0)}, "partition", "0000:00:00.0"))
+}
+
+func TestWholeGPUBaseline(t *testing.T) {
+	const parent = "0000:19:00.0"
+	const other = "0000:3b:00.0"
+	entry := func(pci string, simd, cu int, vram uint64) map[string]interface{} {
+		return map[string]interface{}{"pciAddr": pci, "simdCount": simd, "cuCount": cu, "vramBytes": vram}
+	}
+	const whole = uint64(309220868096)
+
+	t.Run("SPX single entry is unchanged", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{
+			parent: entry(parent, 1024, 256, whole),
+			other:  entry(other, 1024, 256, whole),
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, whole, mem)
+	})
+
+	t.Run("already CPX sums parent and sub-partitions", func(t *testing.T) {
+		share := whole / 8
+		gpus := map[string]map[string]interface{}{
+			parent: entry(parent, 128, 32, share),
+			other:  entry(other, 1024, 256, whole),
+		}
+		for i := 1; i < 8; i++ {
+			gpus["/sys/devices/platform/amdgpu_xcp_"+string(rune('0'+i))] = entry(parent, 128, 32, share)
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, whole, mem)
+		// Per-partition values match the SPX case.
+		assert.Equal(t, 128, simd/8)
+		assert.Equal(t, whole/8, mem/8)
+	})
+
+	t.Run("unequal shares sum to the total", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{
+			parent:      entry(parent, 512, 128, whole/2+4*1024*1024),
+			"xcp_1":     entry(parent, 512, 128, whole/2-4*1024*1024),
+			"unrelated": entry(other, 1024, 256, whole),
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, whole, mem)
+	})
+}
+
+func TestWholeGPUBaselineUnreadableShares(t *testing.T) {
+	const parent = "0000:19:00.0"
+	entry := func(pci string, simd, cu int, vram uint64) map[string]interface{} {
+		return map[string]interface{}{"pciAddr": pci, "simdCount": simd, "cuCount": cu, "vramBytes": vram}
+	}
+	const share = uint64(38652608512)
+
+	t.Run("parent memory unreadable yields 0 memory but sums SIMD and CU", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{parent: entry(parent, 128, 32, 0)}
+		for _, k := range []string{"xcp_1", "xcp_2"} {
+			gpus[k] = entry(parent, 128, 32, share)
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 384, simd)
+		assert.Equal(t, 96, cu)
+		assert.Equal(t, uint64(0), mem)
+	})
+
+	t.Run("sub-partition with zero SIMD yields 0 SIMD only", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{
+			parent:  entry(parent, 128, 32, share),
+			"xcp_1": entry(parent, 0, 32, share),
+			"xcp_2": entry(parent, 128, 32, share),
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 0, simd)
+		assert.Equal(t, 96, cu)
+		assert.Equal(t, 3*share, mem)
+	})
+
+	t.Run("all readable sums", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{
+			parent:  entry(parent, 128, 32, share),
+			"xcp_1": entry(parent, 128, 32, share),
+		}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 256, simd)
+		assert.Equal(t, 64, cu)
+		assert.Equal(t, 2*share, mem)
+	})
+
+	t.Run("single unreadable entry behaves as before", func(t *testing.T) {
+		gpus := map[string]map[string]interface{}{parent: entry(parent, 1024, 256, 0)}
+		simd, cu, mem := wholeGPUBaseline(gpus, parent)
+		assert.Equal(t, 1024, simd)
+		assert.Equal(t, 256, cu)
+		assert.Equal(t, uint64(0), mem)
+	})
+}
+
+// TestEnumerateAllPossibleDevicesSyntheticBaseline feeds SPX and already-CPX
+// shaped GPU maps through enumerateAllPossibleDevices and checks the synthetic
+// devices advertise identical per-partition numbers.
+func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
+	const pci = "0000:19:00.0"
+	const whole = uint64(309220868096)
+	parentEntry := func(simd, cu int, vram uint64) map[string]interface{} {
+		return map[string]interface{}{
+			"card": 1, "renderD": 128, "kfdID": "1", "deviceID": "0x75a0",
+			"driverVersion": "6.14.0", "productName": "MI350X", "numaNode": 0,
+			"pciAddr": pci, "computePartitionType": "spx", "memoryPartitionType": "nps1",
+			"simdCount": simd, "cuCount": cu, "vramBytes": vram,
+		}
+	}
+	run := func(gpus map[string]map[string]interface{}) AllocatableDevices {
+		orig := getAMDGPUs
+		getAMDGPUs = func() map[string]map[string]interface{} { return gpus }
+		t.Cleanup(func() { getAMDGPUs = orig })
+		devs, _, _, err := enumerateAllPossibleDevices(true)
+		require.NoError(t, err)
+		return devs
+	}
+
+	spx := run(map[string]map[string]interface{}{pci: parentEntry(1024, 256, whole)})
+
+	cpx := map[string]map[string]interface{}{pci: parentEntry(128, 32, whole/8)}
+	for i := 1; i < 8; i++ {
+		cpx[fmt.Sprintf("/sys/devices/platform/amdgpu_xcp_%d", i)] = map[string]interface{}{
+			"pciAddr": pci, "simdCount": 128, "cuCount": 32, "vramBytes": whole / 8,
+		}
+	}
+	partitioned := run(cpx)
+
+	require.Len(t, spx, len(consts.ValidPartitionConfigs))
+	require.Len(t, partitioned, len(spx))
+	for name, want := range spx {
+		got, ok := partitioned[name]
+		require.True(t, ok, "device %s missing", name)
+		assert.Equal(t, want.SyntheticPartition.MemoryBytes, got.SyntheticPartition.MemoryBytes, name)
+		assert.Equal(t, want.SyntheticPartition.SimdUnits, got.SyntheticPartition.SimdUnits, name)
+		assert.Equal(t, want.SyntheticPartition.ComputeUnits, got.SyntheticPartition.ComputeUnits, name)
+	}
 }
