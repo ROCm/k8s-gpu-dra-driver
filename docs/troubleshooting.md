@@ -120,8 +120,9 @@ To collect everything below in one archive for a bug report, run the
 ## Collecting tech-support
 
 `scripts/techsupport-dump.sh` collects the logs, manifests and node state
-needed to debug a failed DRA run into a single `.tgz`. It needs only `kubectl`
-(or `oc`) and your kubeconfig (`KUBECONFIG` is honoured). It is best-effort:
+needed to debug a failed DRA run into a single `.tgz`. It needs only `bash`
+3.2 or newer (the macOS default works) and `kubectl` (or `oc`) with your
+kubeconfig (`KUBECONFIG` is honoured). It is best-effort:
 a command that fails is recorded in `errors.txt` and the run continues, so it
 also works when the plugin pod is CrashLooping or a `resource.k8s.io` kind is
 not served by your cluster. It only reads from the cluster, apart from one
@@ -137,20 +138,26 @@ chmod +x techsupport-dump.sh
 ./techsupport-dump.sh --kubectl oc -o /tmp  # OpenShift, custom output dir
 ```
 
+The OpenShift (`oc`) path has not been validated on a real OpenShift cluster.
+With `oc`, the node debug pod uses `oc debug`'s own default image and
+`--debug-image` is not applied.
+
 The script prints the archive path when done, for example
 `./dra-techsupport-20260101T120000Z.tgz`.
 
 | Flag | Meaning |
 |---|---|
 | `-n, --namespace NS` | Driver namespace (default: found by label across all namespaces) |
-| `-l, --selector SEL` | Plugin pod label selector (default `app.kubernetes.io/component=kubeletplugin`) |
+| `-l, --selector SEL` | Plugin pod label selector (default `app.kubernetes.io/name=k8s-gpu-dra-driver,app.kubernetes.io/component=kubeletplugin`). The webhook selector is derived from it by replacing `kubeletplugin` with `webhook`. Set this if the chart uses `nameOverride`. |
 | `-o, --output-dir DIR` | Where to write the directory and archive (default: current directory) |
-| `--node NAME` | Only collect node-level data for this node (repeatable) |
+| `--node NAME` | Only collect node-level data for this node (repeatable). A node without a plugin pod is still collected through the debug pod with default paths (with a warning); a node that does not exist is reported as a failure |
 | `--since DUR` / `--tail N` | Log and kubelet journal window (default `24h`) and max lines per container (default `10000`) |
+| `--journal-lines N` | Max kubelet journal lines per node (default `20000`). The journal travels through the debug pod's container log, which kubelet rotates at about 10 MiB, so a very large value can get truncated; truncated sections are reported as FAIL |
 | `--kubectl CMD` | Client to use, e.g. `oc` or `"kubectl --context foo"` |
 | `--debug-image IMG` | Image for the node debug pod (default: the DaemonSet's `driver-init` image) |
 | `--kubelet-unit UNIT` | systemd unit for the kubelet journal. Default: `kubelet`, else the first existing of `k3s`, `k3s-agent`, `rke2-server`, `rke2-agent`; the unit used is the first line of `kubelet-journal-dra.txt` |
-| `--no-node-debug` | Do not create the node debug pod (kubelet journal and `amd-smi` are then missing) |
+| `--debug-timeout SECS` | How long to wait for the debug pod to finish (default `180`) |
+| `--no-node-debug` | Do not create the node debug pod (kubelet journal, `amd-smi` and `dmesg` are then missing) |
 | `--timeout SECS` | Per-command timeout (default `120`) |
 
 ### What is collected
@@ -169,18 +176,27 @@ dra-techsupport-<timestamp>/
                      <container>.previous.log for all init and regular containers
   nodes/<node>/      node.yaml (taints, cordon state), describe, events,
                      kubelet-journal-dra.txt, plugin-registry-dir.txt,
-                     plugins-dir.txt, cdi-specs.txt, lsmod.txt, dmesg.txt,
-                     amd-smi-list.txt, amd-smi-partition.txt
+                     plugins-dir.txt, cdi-specs.txt, checkpoint.json, lsmod.txt,
+                     dmesg.txt, amd-smi-list.txt, amd-smi-partition.txt
 ```
 
 Node-level data is read from the plugin pod with `kubectl exec` where the pod
-has access (kubelet plugin and registry directories, CDI directory, `lsmod`,
-`dmesg`). The plugin pod cannot see the kubelet journal and its image does not
-contain the `amd-smi` command, so those, and any `exec` item that failed, are
-collected with a temporary `kubectl debug node/<node>` pod that runs
-`chroot /host`. This needs permission to create a privileged pod in the driver
-namespace and a host-installed `amd-smi` (looked up on `PATH`, `/opt/rocm/bin`, `/opt/rocm-*/bin` and `/opt/rocm/core-*/bin`);
-if either is missing the corresponding file records the reason. Nothing is written on the node.
+has access: the kubelet plugin and registry directories, the CDI directory and
+spec contents, the driver's `checkpoint.json` (prepared claims and device,
+partition and PCI identifiers; no credentials; capped at 1 MiB) and `lsmod`.
+The plugin pod cannot see the kubelet journal and its image contains neither
+the `amd-smi` command nor `dmesg`, so the kubelet journal, `amd-smi` and
+`dmesg`, plus any `exec` item that failed (for example when the plugin pod is
+CrashLooping), are collected with a temporary `kubectl debug node/<node>` pod
+that runs `chroot /host`. With `--no-node-debug` none of these is collected
+(`dmesg` is still attempted via `exec` and is expected to fail on the stock
+image). The debug pod needs permission to create a privileged pod in the driver
+namespace and a host-installed `amd-smi` (looked up on `PATH`, `/opt/rocm/bin`,
+`/opt/rocm-*/bin` and `/opt/rocm/core-*/bin`); if either is missing the
+corresponding file records the reason and the item is marked FAIL in
+`SUMMARY.txt`. Nothing is written on the node. `SUMMARY.txt` records the
+`--kubectl` command with credential-style flags (`--token`, `--password`,
+`--client-key`, `--client-certificate`, `--as*`) masked.
 
 ### Attaching to a bug report
 
