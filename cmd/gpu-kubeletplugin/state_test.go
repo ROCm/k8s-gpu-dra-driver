@@ -34,6 +34,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -827,57 +828,138 @@ func TestPrepare_RejectsDevicePreparedForAnotherClaim(t *testing.T) {
 	assert.Equal(t, "gpu-0-128", devices[0].DeviceName)
 }
 
-// checkpointedGPUState returns a DeviceState whose checkpoint holds an
-// exclusive GPU claim, as after a node reboot, with no CDI spec written yet.
-func checkpointedGPUState(t *testing.T) (*DeviceState, *resourceapi.ResourceClaim, string) {
+// A reboot rebinds a converted GPU to amdgpu, and startup recovery drops its
+// conversion record. Prepare of the checkpointed claim must convert and bind
+// the GPU again and write the VFIO nodes as they are now, not the saved ones.
+// A checkpoint from before boot IDs were recorded, with its spec gone, counts
+// as an earlier boot.
+func TestPrepare_VfioClaimFromEarlierBootIsConfiguredAgain(t *testing.T) {
+	for name, bootID := range map[string]string{"earlier boot": earlierBoot, "no boot ID": ""} {
+		t.Run(name, func(t *testing.T) {
+			enableVFIOPassthrough(t)
+			state, root, cdiRoot := newLifecycleState(t, true, allVfioNodes...)
+			state.bootID = thisBoot
+			claim := vfioClaim("gpu-0-128", `{"backendPolicy":"RequireIommuFD"}`)
+			stale := &PreparedDevice{
+				Device: drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: "gpu-0-128"},
+				ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{
+					DeviceNodes: []*cdispec.DeviceNode{{Path: "/dev/vfio/41", HostPath: "/dev/vfio/41", Type: "c", Major: 509, Permissions: "rwm"}},
+				}},
+				BootID: bootID,
+			}
+			if bootID != "" {
+				stale.PCIAddress = convertAddr
+			}
+			cp := newCheckpoint()
+			cp.V1.PreparedClaims["claim-uid"] = PreparedDevices{stale}
+			require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+
+			devices, err := state.Prepare(claim)
+			require.NoError(t, err)
+			require.Len(t, devices, 1)
+
+			bound, err := os.ReadFile(filepath.Join(root, "sys/bus/pci/drivers/vfio-pci/bind"))
+			require.NoError(t, err)
+			assert.Contains(t, string(bound), convertAddr)
+			assert.Equal(t, consts.VfioDeviceType, state.allocatable["gpu-0-128"].Type())
+
+			spec := readClaimSpec(t, cdiRoot)
+			require.Len(t, spec.Devices, 1)
+			var paths []string
+			for _, n := range spec.Devices[0].ContainerEdits.DeviceNodes {
+				paths = append(paths, n.Path)
+			}
+			assert.Equal(t, []string{
+				filepath.Join(root, "dev/vfio/devices/vfio5"), filepath.Join(root, "dev/vfio/vfio"), filepath.Join(root, "dev/iommu"),
+			}, paths)
+
+			cp = newCheckpoint()
+			require.NoError(t, state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp))
+			require.Len(t, cp.V1.PreparedClaims["claim-uid"], 1)
+			assert.Equal(t, thisBoot, cp.V1.PreparedClaims["claim-uid"][0].BootID)
+			assert.Equal(t, convertAddr, cp.V1.PreparedClaims["claim-uid"][0].PCIAddress)
+			assert.Contains(t, cp.V1.VfioConversions["claim-uid"], "gpu-0-128")
+		})
+	}
+}
+
+const thisBoot, earlierBoot = "boot-2", "boot-1"
+
+// newCheckpointedState returns a DeviceState in boot thisBoot with one GPU,
+// gpu-1-128 at 0000:c3:00.0, a CDI dir, and an empty checkpoint.
+func newCheckpointedState(t *testing.T) (*DeviceState, string) {
 	t.Helper()
 	cdiRoot := t.TempDir()
 	cdi, err := NewCDIHandler(&Config{flags: &Flags{cdiRoot: cdiRoot, nodeName: "node"}})
 	require.NoError(t, err)
 	cm, err := checkpointmanager.NewCheckpointManager(t.TempDir())
 	require.NoError(t, err)
+	require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, newCheckpoint()))
+	return &DeviceState{
+		cdi:               cdi,
+		checkpointManager: cm,
+		nodeName:          "node",
+		bootID:            thisBoot,
+		allocatable: AllocatableDevices{
+			"gpu-1-128": {AmdGpu: &AmdGpuInfo{PCIAddress: "0000:c3:00.0", cardIndex: 1, renderIndex: 128}},
+		},
+	}, cdiRoot
+}
 
-	const claimUID = "claim-uid"
-	device := &PreparedDevice{
-		Device: drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: "gpu-1-128"},
-		ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{
-			DeviceNodes: []*cdispec.DeviceNode{
-				{Path: "/dev/kfd", HostPath: "/dev/kfd", Type: "c", Major: 235, Permissions: "rwm"},
-				{Path: "/dev/dri/card1", HostPath: "/dev/dri/card1", Type: "c", Major: 226, Minor: 1, Permissions: "rwm"},
-				{Path: "/dev/dri/renderD128", HostPath: "/dev/dri/renderD128", Type: "c", Major: 226, Minor: 128, Permissions: "rwm"},
-			},
-		}},
-	}
-	device.CdiDeviceIds = cdi.GetClaimDevices(claimUID, []*PreparedDevice{device})
+// checkpointClaim records device as prepared for claimUID, and returns a claim
+// allocated that device.
+func checkpointClaim(t *testing.T, state *DeviceState, claimUID string, device *PreparedDevice) *resourceapi.ResourceClaim {
+	t.Helper()
 	cp := newCheckpoint()
+	require.NoError(t, state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp))
 	cp.V1.PreparedClaims[claimUID] = PreparedDevices{device}
-	require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, cp))
-
-	claim := &resourceapi.ResourceClaim{
-		ObjectMeta: metav1.ObjectMeta{UID: claimUID},
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+	return &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(claimUID)},
 		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
 			Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{
-				{Request: "gpu", Driver: consts.DriverName, Pool: "node", Device: "gpu-1-128"},
+				{Request: "gpu", Driver: consts.DriverName, Pool: "node", Device: device.DeviceName},
 			}},
 		}},
 	}
-	return &DeviceState{cdi: cdi, checkpointManager: cm}, claim, cdiRoot
 }
 
-// The checkpoint survives a node reboot but the CDI spec dir (tmpfs) does not:
-// Prepare of a checkpointed claim must write the claim's spec again.
-func TestPrepare_CheckpointedClaimRewritesMissingCDISpec(t *testing.T) {
-	state, claim, cdiRoot := checkpointedGPUState(t)
-	require.Empty(t, claimSpecFiles(t, cdiRoot))
+func preparedGPU(name, bootID string, card, renderD int64) *PreparedDevice {
+	return &PreparedDevice{
+		Device: drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: name},
+		ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{
+			DeviceNodes: []*cdispec.DeviceNode{
+				{Path: "/dev/kfd", HostPath: "/dev/kfd", Type: "c", Major: 235, Permissions: "rwm"},
+				{Path: fmt.Sprintf("/dev/dri/card%d", card), HostPath: fmt.Sprintf("/dev/dri/card%d", card), Type: "c", Major: 226, Minor: card, Permissions: "rwm"},
+				{Path: fmt.Sprintf("/dev/dri/renderD%d", renderD), HostPath: fmt.Sprintf("/dev/dri/renderD%d", renderD), Type: "c", Major: 226, Minor: renderD, Permissions: "rwm"},
+			},
+		}},
+		BootID: bootID,
+	}
+}
+
+func readClaimSpec(t *testing.T, cdiRoot string) *cdiapi.Spec {
+	t.Helper()
+	files := claimSpecFiles(t, cdiRoot)
+	require.Len(t, files, 1)
+	spec, err := cdiapi.ReadSpec(filepath.Join(cdiRoot, files[0]), 0)
+	require.NoError(t, err)
+	return spec
+}
+
+// The checkpoint survives a restart of the plugin or kubelet; a claim prepared
+// in this boot is served from it, and its spec is rewritten only if missing.
+func TestPrepare_ClaimFromThisBootRewritesMissingCDISpec(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	device := preparedGPU("gpu-1-128", thisBoot, 1, 128)
+	device.CdiDeviceIds = state.cdi.GetClaimDevices("claim-uid", []*PreparedDevice{device})
+	claim := checkpointClaim(t, state, "claim-uid", device)
 
 	devices, err := state.Prepare(claim)
 	require.NoError(t, err)
 	require.Len(t, devices, 1)
 
-	files := claimSpecFiles(t, cdiRoot)
-	require.Len(t, files, 1)
-	spec, err := cdiapi.ReadSpec(filepath.Join(cdiRoot, files[0]), 0)
-	require.NoError(t, err)
+	spec := readClaimSpec(t, cdiRoot)
 	require.Len(t, spec.Devices, 1)
 	assert.Equal(t, cdiKind+"="+spec.Devices[0].Name, devices[0].CdiDeviceIds[1])
 	var paths []string
@@ -887,25 +969,86 @@ func TestPrepare_CheckpointedClaimRewritesMissingCDISpec(t *testing.T) {
 	assert.Equal(t, []string{"/dev/kfd", "/dev/dri/card1", "/dev/dri/renderD128"}, paths)
 }
 
-func TestPrepare_CheckpointedClaimKeepsExistingCDISpec(t *testing.T) {
-	state, claim, cdiRoot := checkpointedGPUState(t)
-	cp := newCheckpoint()
-	require.NoError(t, state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp))
-	prepared := cp.V1.PreparedClaims[string(claim.UID)]
-	require.NoError(t, state.cdi.CreateClaimSpecFile(string(claim.UID), prepared))
+func TestPrepare_ClaimFromThisBootKeepsExistingCDISpec(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	device := preparedGPU("gpu-1-128", thisBoot, 1, 128)
+	device.CdiDeviceIds = state.cdi.GetClaimDevices("claim-uid", []*PreparedDevice{device})
+	claim := checkpointClaim(t, state, "claim-uid", device)
+	require.NoError(t, state.cdi.CreateClaimSpecFile("claim-uid", PreparedDevices{device}))
 	files := claimSpecFiles(t, cdiRoot)
-	require.Len(t, files, 1)
 	before, err := os.ReadFile(filepath.Join(cdiRoot, files[0]))
 	require.NoError(t, err)
 
 	devices, err := state.Prepare(claim)
 	require.NoError(t, err)
 	require.Len(t, devices, 1)
-	assert.Equal(t, prepared[0].CdiDeviceIds, devices[0].CdiDeviceIds)
+	assert.Equal(t, device.CdiDeviceIds, devices[0].CdiDeviceIds)
 	assert.Equal(t, files, claimSpecFiles(t, cdiRoot))
 	after, err := os.ReadFile(filepath.Join(cdiRoot, files[0]))
 	require.NoError(t, err)
 	assert.Equal(t, string(before), string(after))
+}
+
+// A rewritten spec names a partition share with its slot, so the IDs returned
+// must too, even when the checkpoint stored IDs from an older naming.
+func TestPrepare_PartitionShareFromThisBootRewritesSlotName(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	slot := 2
+	device := preparedGPU("gpu-0-cpx-nps1", thisBoot, 5, 133)
+	device.PartitionSlot = &slot
+	device.CdiDeviceIds = []string{"k8s.gpu.amd.com/gpu=common", "k8s.gpu.amd.com/gpu=claim-uid-gpu-0-cpx-nps1"}
+	claim := checkpointClaim(t, state, "claim-uid", device)
+
+	devices, err := state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+
+	spec := readClaimSpec(t, cdiRoot)
+	require.Len(t, spec.Devices, 1)
+	assert.Equal(t, "claim-uid-gpu-0-cpx-nps1-slot2", spec.Devices[0].Name)
+	assert.Equal(t, []string{"k8s.gpu.amd.com/gpu=common", "k8s.gpu.amd.com/gpu=claim-uid-gpu-0-cpx-nps1-slot2"}, devices[0].CdiDeviceIds)
+}
+
+// Device names follow enumeration order: after a reboot with a GPU missing,
+// gpu-1-128 can be another GPU. Prepare must fail rather than hand it over.
+func TestPrepare_ClaimFromEarlierBootFailsWhenDeviceMoved(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	device := preparedGPU("gpu-1-128", earlierBoot, 1, 128)
+	device.PCIAddress = "0000:c4:00.0"
+	claim := checkpointClaim(t, state, "claim-uid", device)
+
+	_, err := state.Prepare(claim)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "0000:c4:00.0")
+	assert.Contains(t, err.Error(), "0000:c3:00.0")
+	assert.Empty(t, claimSpecFiles(t, cdiRoot))
+}
+
+// A reboot resets partition modes, so a partition share from an earlier boot
+// goes through ApplyPartition again instead of being served from the
+// checkpoint. Here no GPU can be partitioned, so the apply fails.
+func TestPrepare_PartitionShareFromEarlierBootAppliesPartitionAgain(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	const addr = "0000:ee:00.0"
+	state.allocatable = AllocatableDevices{
+		"gpu-0-cpx-nps1": {SyntheticPartition: &SyntheticPartitionDevice{
+			GPUIndex: 0, ComputePartition: consts.ComputePartitionCPX, MemoryPartition: consts.MemoryPartitionNPS1,
+			PartitionCount: 8, PCIAddress: addr,
+		}},
+	}
+	state.syntheticPartition = true
+	state.partitionState = NewPartitionState(map[int]string{0: addr}, nil, state.allocatable, false, nil)
+	slot := 2
+	device := preparedGPU("gpu-0-cpx-nps1", earlierBoot, 5, 133)
+	device.PartitionSlot = &slot
+	device.PCIAddress = addr
+	claim := checkpointClaim(t, state, "claim-uid", device)
+
+	_, err := state.Prepare(claim)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "error applying partition for device gpu-0-cpx-nps1")
+	assert.Empty(t, claimSpecFiles(t, cdiRoot))
+	assert.False(t, state.partitionState.HasReservation("claim-uid"))
 }
 
 func TestValidateNoOverlappingPreparedDevices(t *testing.T) {

@@ -78,6 +78,8 @@ func (d *AllocatableDevice) GetPCIAddress() string {
 		return d.AmdPartition.Parent.PCIAddress
 	case consts.VfioDeviceType:
 		return d.Vfio.PCIAddress
+	case consts.SyntheticPartitionDeviceType:
+		return d.SyntheticPartition.PCIAddress
 	}
 	return ""
 }

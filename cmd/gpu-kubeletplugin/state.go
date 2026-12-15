@@ -41,6 +41,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -81,6 +82,14 @@ type PreparedDevice struct {
 	// ShareKey identifies the allocation share this device represents (see
 	// ShareKey). Persisted so Unprepare releases the exact slot that was reserved.
 	ShareKey string `json:"shareKey,omitempty"`
+
+	// BootID is the node boot this device was prepared in. Its device numbers,
+	// VFIO binding, and partition mode do not outlive that boot.
+	BootID string `json:"bootID,omitempty"`
+
+	// PCIAddress is the GPU the device name referred to when it was prepared.
+	// Device names follow enumeration order, which can change across a reboot.
+	PCIAddress string `json:"pciAddress,omitempty"`
 }
 
 func (pds PreparedDevices) GetDevices() []*drapbv1.Device {
@@ -102,6 +111,7 @@ type DeviceState struct {
 	driver             *driver // back-reference for re-publishing resources
 	syntheticPartition bool    // whether synthetic-partition mode is enabled
 	nodeName           string  // this node's name, matched against allocation results' Pool
+	bootID             string  // the running boot's /proc/sys/kernel/random/boot_id
 }
 
 func NewDeviceState(config *Config) (*DeviceState, error) {
@@ -141,6 +151,11 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		}
 	}
 
+	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, fmt.Errorf("unable to read boot ID: %v", err)
+	}
+
 	state := &DeviceState{
 		cdi:                cdi,
 		allocatable:        allocatable,
@@ -148,6 +163,7 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		checkpointManager:  checkpointManager,
 		syntheticPartition: autoPartition,
 		nodeName:           config.flags.nodeName,
+		bootID:             strings.TrimSpace(string(bootID)),
 	}
 
 	// Set up partition state for synthetic-partition mode
@@ -222,13 +238,26 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 	}
 	preparedClaims := checkpoint.V1.PreparedClaims
 
-	if preparedClaims[claimUID] != nil {
-		// The checkpoint outlives a node reboot but the CDI spec dir is usually
-		// tmpfs, so rewrite the claim's spec before handing its devices back.
-		if err := s.cdi.CreateClaimSpecFile(claimUID, preparedClaims[claimUID]); err != nil {
-			return nil, fmt.Errorf("unable to recreate CDI spec file for claim from checkpoint: %v", err)
+	if prepared := preparedClaims[claimUID]; prepared != nil {
+		thisBoot, err := s.preparedThisBoot(claimUID, prepared)
+		if err != nil {
+			return nil, fmt.Errorf("unable to check CDI spec file for claim: %v", err)
 		}
-		return preparedClaims[claimUID].GetDevices(), nil
+		if thisBoot {
+			return s.restoreClaimSpecFile(claimUID, prepared)
+		}
+		// The checkpoint outlives a reboot but the prepared state does not:
+		// prepare the claim again from the devices as they are now.
+		for _, device := range prepared {
+			current := ""
+			if allocDev := s.allocatable[device.DeviceName]; allocDev != nil {
+				current = allocDev.GetPCIAddress()
+			}
+			if device.PCIAddress != "" && current != device.PCIAddress {
+				return nil, fmt.Errorf("device %s of claim %s was the GPU at %s before the node rebooted, and is now %q", device.DeviceName, claimUID, device.PCIAddress, current)
+			}
+		}
+		klog.Infof("Claim %s was prepared before the node rebooted; preparing it again", claimUID)
 	}
 
 	if err := validateNoOverlappingPreparedDevices(claim, preparedClaims); err != nil {
@@ -357,6 +386,38 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 	// before the hardware apply, so no re-publish is needed here.
 
 	return preparedClaims[claimUID].GetDevices(), nil
+}
+
+// preparedThisBoot reports whether a checkpointed claim was prepared in the
+// running boot. Claims checkpointed before boot IDs were recorded count as this
+// boot while their CDI spec, which lives on tmpfs, is still on disk.
+func (s *DeviceState) preparedThisBoot(claimUID string, devices PreparedDevices) (bool, error) {
+	for _, device := range devices {
+		if device.BootID != "" {
+			return device.BootID == s.bootID, nil
+		}
+	}
+	return s.cdi.ClaimSpecFileExists(claimUID)
+}
+
+// restoreClaimSpecFile returns the devices of a claim prepared in this boot,
+// rewriting its CDI spec if it has gone missing. An existing spec is left as
+// is: it was written with the device IDs stored next to it.
+func (s *DeviceState) restoreClaimSpecFile(claimUID string, devices PreparedDevices) ([]*drapbv1.Device, error) {
+	exists, err := s.cdi.ClaimSpecFileExists(claimUID)
+	if err != nil {
+		return nil, fmt.Errorf("unable to check CDI spec file for claim: %v", err)
+	}
+	if exists {
+		return devices.GetDevices(), nil
+	}
+	for _, device := range devices {
+		device.CdiDeviceIds = s.cdi.GetClaimDevices(claimUID, []*PreparedDevice{device})
+	}
+	if err := s.cdi.CreateClaimSpecFile(claimUID, devices); err != nil {
+		return nil, fmt.Errorf("unable to recreate CDI spec file for claim from checkpoint: %v", err)
+	}
+	return devices.GetDevices(), nil
 }
 
 // validateNoOverlappingPreparedDevices rejects a claim that names an exclusive
@@ -780,6 +841,10 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 				},
 				ContainerEdits: perDeviceCDIContainerEdits[key],
 				ShareKey:       key,
+				BootID:         s.bootID,
+			}
+			if allocDev := s.allocatable[result.Device]; allocDev != nil {
+				device.PCIAddress = allocDev.GetPCIAddress()
 			}
 
 			// Record the partition slot so the CDI device name is unique per share
