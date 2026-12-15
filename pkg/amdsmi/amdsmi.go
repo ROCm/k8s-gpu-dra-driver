@@ -424,9 +424,19 @@ func MarketNames() (map[string]string, error) {
 			klog.Warningf("amdsmi_get_gpu_asic_info failed for GPU %s with status %d, skipping", addr, int(ret))
 			continue
 		}
-		if name := strings.TrimSpace(C.GoString(&info.market_name[0])); name != "" {
+		if name := marketNameString(C.GoStringN(&info.market_name[0], C.int(len(info.market_name)))); name != "" {
 			names[addr] = name
 		}
 	}
 	return names, nil
+}
+
+// marketNameString cuts a fixed-size C char array at its first NUL byte and trims
+// whitespace. The header does not promise market_name is NUL-terminated, so the
+// caller reads the full array rather than relying on C.GoString finding one.
+func marketNameString(raw string) string {
+	if i := strings.IndexByte(raw, 0); i >= 0 {
+		raw = raw[:i]
+	}
+	return strings.TrimSpace(raw)
 }

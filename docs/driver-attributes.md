@@ -35,7 +35,9 @@ The following attributes are attached to each full GPU device:
 - `type` (string): `amdgpu`
 - `deviceID` (string): PCI device ID from sysfs (e.g., `0x740f`). All GPUs
   of the same model share the same `deviceID`.
-- `productName` (string): Product name (normalized)
+- `productName` (string): Product name (normalized). Read from sysfs
+  `product_name`, falling back to the AMD SMI market name when the sysfs value
+  is empty or missing. Spaces and `/` become `_` and parentheses are removed.
 - `driverVersion` (semver): Kernel driver version
 - `partitionProfile` (string): For platforms that support partitioning, the
   current compute+memory profile (e.g., `spx_nps1`); omitted on devices
