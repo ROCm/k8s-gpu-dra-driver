@@ -179,6 +179,10 @@ This is the device a Strix Halo publishes with the gate on:
   memory.
 - A GPU whose memory reads as `0` stays exclusive. Partitions and
   auto-partition devices are unaffected.
+- The gate can be turned on or off while claims are running. The scheduler
+  doesn't place a share beside a claim allocated with the gate off, or a
+  claim allocated with the gate off beside a share, and prepare refuses both.
+  Each waits until the GPU is free.
 
 See `example/example-memory-shares.yaml` for two pods sharing one GPU.
 

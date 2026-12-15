@@ -834,6 +834,7 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 		"gpu-41-169":     {AmdGpu: &AmdGpuInfo{cardIndex: 41, renderIndex: 169, MemoryBytes: uint64(16 * gib)}},
 		"gpu-49-177":     {AmdGpu: &AmdGpuInfo{cardIndex: 49, renderIndex: 177, MemoryBytes: uint64(16 * gib), AllowSharing: true}},
 		"gpu-57-185":     {AmdGpu: &AmdGpuInfo{cardIndex: 57, renderIndex: 185, MemoryBytes: uint64(16 * gib), AllowSharing: true}},
+		"gpu-73-201":     {AmdGpu: &AmdGpuInfo{cardIndex: 73, renderIndex: 201, MemoryBytes: uint64(16 * gib)}},
 		"gpu-0-cpx-nps1": {SyntheticPartition: &SyntheticPartitionDevice{ComputePartition: consts.ComputePartitionCPX, MemoryPartition: consts.MemoryPartitionNPS1, PartitionCount: 8}},
 	}}
 	prepared := PreparedClaims{
@@ -842,7 +843,10 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 			{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-49-177"}, GPUShareID: "share-a"},
 			{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-0-cpx-nps1"}},
 		},
+		// Holds the GPU alone, as a claim prepared before the gate was turned on does.
 		"claim-c": {{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-57-185"}}},
+		// A share prepared before the gate was turned off.
+		"claim-d": {{Device: drapbv1.Device{PoolName: "node", DeviceName: "gpu-73-201"}, GPUShareID: "share-d"}},
 	}
 	claimWith := func(uid string, result resourceapi.DeviceRequestAllocationResult) *resourceapi.ResourceClaim {
 		return &resourceapi.ResourceClaim{
@@ -881,6 +885,7 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 		{"all memory beside a share", claimWith("claim-b", share("gpu-49-177", 16*gib)), "claim-a"},
 		{"no consumed capacity beside a share", claimWith("claim-b", share("gpu-49-177", 0)), "claim-a"},
 		{"share beside a claim that holds the GPU alone", claimWith("claim-b", share("gpu-57-185", 4*gib)), "claim-c"},
+		{"claim without a share ID beside a share", claimWith("claim-b", result("node", "gpu-73-201")), "claim-d"},
 		{"unallocated claim", &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim-b"}}, ""},
 	}
 	for _, tt := range tests {
