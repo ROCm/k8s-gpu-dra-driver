@@ -253,7 +253,8 @@ This mode requires Kubernetes 1.36+ with DRA beta features enabled.
 2. For each GPU that supports compute partitioning, it generates one virtual
    device per valid compute+memory combination:
    - `spx-nps1` -- full GPU (1 partition)
-   - `dpx-nps2` -- dual partition (2 partitions)
+   - `dpx-nps1`, `dpx-nps2` -- dual partition (2 partitions)
+   - `qpx-nps1` -- quad partition (4 partitions)
    - `cpx-nps1` -- 8-way compute partition, single memory domain
    - `cpx-nps4` -- 8-way compute partition, 4-way memory domain
 3. When a ResourceClaim is allocated and prepared, the driver calls `amd-smi`
@@ -274,13 +275,13 @@ example `gpu-0-cpx-nps4` or `gpu-1-spx-nps1`.
 The `type` attribute on auto-partition devices uses the same values as normal
 devices to maintain compatibility with existing selectors:
 - `type = amdgpu` for SPX mode (full GPU, 1 partition)
-- `type = amdgpu-partition` for DPX/CPX modes (partitioned)
+- `type = amdgpu-partition` for DPX/QPX/CPX modes (partitioned)
 
 ### Attributes for an auto-partition device
 
 - `type` (string): `amdgpu` or `amdgpu-partition` (see above)
 - `computePartition` (string): compute partition mode -- one of `spx`, `dpx`,
-  `cpx`
+  `qpx`, `cpx`
 - `memoryPartition` (string): memory partition mode -- one of `nps1`, `nps2`,
   `nps4`
 - `gpuIndex` (int): physical GPU index on the node (0-based, sorted by PCI
@@ -298,13 +299,52 @@ devices to maintain compatibility with existing selectors:
 ### Capacity values for auto-partition devices
 
 - `partitions` (quantity): number of partitions this configuration creates
-  (1 for SPX, 2 for DPX, 8 for CPX). This is a consumable capacity --
+  (1 for SPX, 2 for DPX, 4 for QPX, 8 for CPX). This is a consumable capacity --
   multiple allocations can share the same partition configuration up to this
   count. A default request of 1 is applied when no explicit request is made.
-- `memory` (quantity, bytes): per-partition VRAM (total GPU VRAM divided by
-  partition count)
-- `computeUnits` (quantity): per-partition CUs
-- `simdUnits` (quantity): per-partition SIMD units
+- `memory` (quantity, bytes), `computeUnits` (quantity) and `simdUnits`
+  (quantity): see below.
+
+For devices with more than one partition, the published `value` of `memory`,
+`computeUnits` and `simdUnits` is the total across all partitions of that
+configuration (per-partition amount multiplied by the partition count). The
+per-partition amount is published in `requestPolicy.default`, which is also the
+only valid request value; each allocation consumes one partition's worth. For
+SPX (1 partition) there is no `requestPolicy` and `value` is the whole GPU.
+
+Per-partition memory is estimated as whole-GPU VRAM divided by the partition
+count. In NPS1 this matches what the kernel reports. In NPS2 and NPS4 the memory
+domains are not guaranteed to be equal in size, so the kernel's per-partition
+figure can differ from the estimate by a few MiB (measured 8 MiB for `dpx-nps2`
+on MI350X).
+
+To select by per-partition size, request the amount in `capacity.requests`
+on the claim. The request is checked against each device's `requestPolicy`: it
+is rounded up to the nearest valid value, and a device whose valid values are
+all smaller is ineligible. A multi-partition device has a single valid value
+(one partition's share), so the request below matches only configurations whose
+per-partition memory is at least 30Gi. SPX devices have no `requestPolicy`, so
+they match when the whole GPU is at least that large.
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: gpu-30gi-per-partition
+spec:
+  devices:
+    requests:
+    - name: gpu
+      exactly:
+        deviceClassName: gpu.amd.com
+        capacity:
+          requests:
+            memory: 30Gi
+```
+
+A CEL selector on `device.capacity["gpu.amd.com"].memory` compares against the
+device total, not one partition's share, so do not use it alone to select by
+partition size.
 
 ### Shared counters
 
