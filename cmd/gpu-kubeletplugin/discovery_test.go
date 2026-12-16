@@ -112,6 +112,29 @@ func TestPartitionTopologyUsesParentPCIAddress(t *testing.T) {
 	}
 }
 
+func TestEnumerateAMDGPUsSkipsInvalidPCIAddresses(t *testing.T) {
+	const valid = "0000:04:00.0"
+	entries := map[string]map[string]interface{}{
+		"0000:01:00.0": {},
+		"0000:02:00.0": {"pciAddr": ""},
+		"0000:03:00.0": {"pciAddr": 3},
+		valid: {
+			"pciAddr": valid, "card": 1, "renderD": 128,
+			"computePartitionType": "", "memoryPartitionType": "",
+			"kfdID": "123", "deviceID": "0x75a0", "driverVersion": "7.2.3",
+			"productName": "GPU", "numaNode": 0, "vramBytes": uint64(1 << 30),
+		},
+	}
+	for _, synthetic := range []bool{false, true} {
+		devices, addresses, _ := enumerateAMDGPUs(entries, synthetic, deviceattribute.WithFSFromRoot(t.TempDir()))
+		require.Len(t, devices, 1)
+		require.Contains(t, devices, "gpu-1-128")
+		if synthetic {
+			require.Equal(t, map[int]string{0: valid}, addresses)
+		}
+	}
+}
+
 func TestGetMemoryBytes(t *testing.T) {
 	withVram := map[string]interface{}{"vramBytes": uint64(16 * 1024 * 1024 * 1024)}
 	assert.Equal(t, uint64(16*1024*1024*1024), getMemoryBytes(withVram, "device", "0000:00:00.0"))

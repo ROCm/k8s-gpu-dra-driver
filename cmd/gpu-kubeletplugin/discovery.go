@@ -207,7 +207,11 @@ func enumerateAMDGPUs(
 		gpuInfoMap := allAMDGPUs[key]
 		// XCP partitions have platform keys (amdgpu_xcp_N) but share the
 		// physical GPU's PCI address for all topology lookups.
-		pciAddr := gpuInfoMap["pciAddr"].(string)
+		pciAddr, ok := gpuInfoMap["pciAddr"].(string)
+		if !ok || pciAddr == "" {
+			klog.Warningf("Skipping GPU entry %q with missing or invalid pciAddr", key)
+			continue
+		}
 
 		// Synthetic partitions are generated once per physical GPU.
 		if enableSyntheticPartition && key != pciAddr {
