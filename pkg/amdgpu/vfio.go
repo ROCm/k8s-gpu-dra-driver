@@ -37,6 +37,13 @@ var (
 	VFIODevicesRoot      = "/dev/vfio"
 	VFIODevicesPath      = "/dev/vfio/devices"
 	IommuDevicePath      = "/dev/iommu"
+
+	// Roots used by GPU discovery, kept here so one call rebases every sysfs path.
+	AMDGPUModulePath    = "/sys/module/amdgpu"
+	AMDGPUDriversPath   = "/sys/module/amdgpu/drivers"
+	DRMClassPath        = "/sys/class/drm"
+	PlatformDevicesPath = "/sys/devices/platform"
+	KFDTopologyPath     = "/sys/class/kfd/kfd"
 )
 
 // SetSysfsRoot rebases all sysfs/devfs path variables under the given root.
@@ -52,6 +59,11 @@ func SetSysfsRoot(root string) {
 	VFIODevicesRoot = filepath.Join(root, "dev/vfio")
 	VFIODevicesPath = filepath.Join(root, "dev/vfio/devices")
 	IommuDevicePath = filepath.Join(root, "dev/iommu")
+	AMDGPUModulePath = filepath.Join(root, "sys/module/amdgpu")
+	AMDGPUDriversPath = filepath.Join(root, "sys/module/amdgpu/drivers")
+	DRMClassPath = filepath.Join(root, "sys/class/drm")
+	PlatformDevicesPath = filepath.Join(root, "sys/devices/platform")
+	KFDTopologyPath = filepath.Join(root, "sys/class/kfd/kfd")
 }
 
 // ResetSysfsRoot restores all path variables to their real system defaults.
@@ -66,6 +78,11 @@ func ResetSysfsRoot() {
 	VFIODevicesRoot = "/dev/vfio"
 	VFIODevicesPath = "/dev/vfio/devices"
 	IommuDevicePath = "/dev/iommu"
+	AMDGPUModulePath = "/sys/module/amdgpu"
+	AMDGPUDriversPath = "/sys/module/amdgpu/drivers"
+	DRMClassPath = "/sys/class/drm"
+	PlatformDevicesPath = "/sys/devices/platform"
+	KFDTopologyPath = "/sys/class/kfd/kfd"
 }
 
 // PFInfo holds metadata for a Physical Function already bound to vfio-pci
