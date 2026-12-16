@@ -375,3 +375,41 @@ func TestGetIommuFDCdev_EmptyDir(t *testing.T) {
 	_, err := GetIommuFDCdev("0000:0d:00.0")
 	assert.Error(t, err)
 }
+
+func TestReadProductName(t *testing.T) {
+	const addr = "0000:0c:00.0"
+	writeDRM := func(t *testing.T, dev, content string) {
+		cardDir := filepath.Join(dev, "drm/card0/device")
+		require.NoError(t, os.MkdirAll(cardDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(cardDir, "product_name"), []byte(content), 0644))
+	}
+
+	t.Run("drm card path present", func(t *testing.T) {
+		root := setupFakeSysfs(t)
+		writeDRM(t, createFakePCIDevice(t, root, addr, nil, nil), "AMD Instinct MI300X\n")
+		assert.Equal(t, "AMD_Instinct_MI300X", readProductName(addr))
+	})
+
+	t.Run("empty drm file falls through to direct file", func(t *testing.T) {
+		root := setupFakeSysfs(t)
+		dev := createFakePCIDevice(t, root, addr, map[string]string{"product_name": "AMD Instinct MI325X"}, nil)
+		writeDRM(t, dev, "\n")
+		assert.Equal(t, "AMD_Instinct_MI325X", readProductName(addr))
+	})
+
+	t.Run("direct product_name present", func(t *testing.T) {
+		root := setupFakeSysfs(t)
+		createFakePCIDevice(t, root, addr, map[string]string{"product_name": "AMD Instinct MI325X"}, nil)
+		assert.Equal(t, "AMD_Instinct_MI325X", readProductName(addr))
+	})
+
+	t.Run("missing or empty returns empty without AMD SMI", func(t *testing.T) {
+		root := setupFakeSysfs(t)
+		dev := createFakePCIDevice(t, root, addr, nil, nil)
+		calls := stubMarketNames(t, map[string]string{addr: "AMD Instinct MI350P"}, nil)
+		assert.Equal(t, "", readProductName(addr))
+		writeDRM(t, dev, "")
+		assert.Equal(t, "", readProductName(addr))
+		assert.Equal(t, 0, *calls)
+	})
+}

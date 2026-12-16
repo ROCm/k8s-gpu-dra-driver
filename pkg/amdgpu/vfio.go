@@ -23,7 +23,7 @@ import (
 	"strings"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
-	"github.com/golang/glog"
+	klog "k8s.io/klog/v2"
 )
 
 var (
@@ -112,7 +112,7 @@ func GetPFMapping() (map[string][]PFInfo, error) {
 
 		iommuGroup, err := GetIOMMUGroup(pciAddr)
 		if err != nil {
-			glog.Warningf("Failed to get IOMMU group for %s: %v", pciAddr, err)
+			klog.Warningf("Failed to get IOMMU group for %s: %v", pciAddr, err)
 			continue
 		}
 
@@ -128,7 +128,7 @@ func GetPFMapping() (map[string][]PFInfo, error) {
 			ProductName: productName,
 			NumaNode:    numaNode,
 		})
-		glog.Infof("VFIO PF (pre-bound): %s IOMMU group: %s device: %s", pciAddr, iommuGroup, deviceID)
+		klog.Infof("VFIO PF (pre-bound): %s IOMMU group: %s device: %s", pciAddr, iommuGroup, deviceID)
 	}
 	return pfMap, nil
 }
@@ -211,7 +211,7 @@ func GetVFMapping() (map[string][]VFInfo, error) {
 				continue
 			}
 			if vfDriver != "" && vfDriver != consts.VFIODriverName {
-				glog.V(2).Infof("Skipping VF %s: bound to %s", vfAddr, vfDriver)
+				klog.V(2).Infof("Skipping VF %s: bound to %s", vfAddr, vfDriver)
 				continue
 			}
 
@@ -234,7 +234,7 @@ func GetVFMapping() (map[string][]VFInfo, error) {
 				NumaNode:         numaNode,
 			}
 			vfMap[iommuGroup] = append(vfMap[iommuGroup], vfInfo)
-			glog.Infof("VFIO VF: PF %s -> VF %s IOMMU group: %s", pfAddr, vfAddr, iommuGroup)
+			klog.Infof("VFIO VF: PF %s -> VF %s IOMMU group: %s", pfAddr, vfAddr, iommuGroup)
 		}
 	}
 	return vfMap, nil
@@ -344,21 +344,23 @@ func readSysfsFile(path string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// readProductName reads the product_name from sysfs for a PCI device.
+// readProductName reads the product_name from sysfs for a PCI device. It is
+// sysfs-only: VFIO-bound PFs have no amdgpu driver, so AMD SMI cannot enumerate
+// them and is not used as a fallback. An empty DRM-path file falls through to the
+// direct product_name file.
 func readProductName(pciAddr string) string {
 	// Try the DRM card path first.
 	matches, _ := filepath.Glob(filepath.Join(PCIDevicePath, pciAddr, "drm/card*/device/product_name"))
 	if len(matches) > 0 {
 		if data, err := os.ReadFile(matches[0]); err == nil {
-			replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
-			return replacer.Replace(strings.TrimSpace(string(data)))
+			if name := normalizeProductName(string(data)); name != "" {
+				return name
+			}
 		}
 	}
 	// Fallback: try device/product_name directly.
-	path := filepath.Join(PCIDevicePath, pciAddr, "product_name")
-	if data, err := os.ReadFile(path); err == nil {
-		replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
-		return replacer.Replace(strings.TrimSpace(string(data)))
+	if data, err := os.ReadFile(filepath.Join(PCIDevicePath, pciAddr, "product_name")); err == nil {
+		return normalizeProductName(string(data))
 	}
 	return ""
 }

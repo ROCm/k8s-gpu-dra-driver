@@ -140,3 +140,24 @@ func TestSetPartitionWithRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestMarketNameString(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"NUL terminated with trailing garbage", "AMD Instinct MI350X\x00junk\x00", "AMD Instinct MI350X"},
+		{"no NUL, full array", "AMD Instinct MI350X", "AMD Instinct MI350X"},
+		{"whitespace trimmed", "  AMD Instinct MI350X \n\x00", "AMD Instinct MI350X"},
+		{"leading NUL is empty", "\x00abc", ""},
+		{"empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := marketNameString(tt.raw); got != tt.want {
+				t.Errorf("marketNameString(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
