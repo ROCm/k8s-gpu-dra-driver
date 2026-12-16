@@ -39,7 +39,7 @@ spec:
       initContainers:
       - name: driver-init
         image: {{ .Values.kubeletPlugin.containers.init.image | quote }}
-        command: ["sh", "-c", "while [ ! -d /sys/class/kfd ] || [ ! -d /sys/module/amdgpu/drivers/ ]; do echo 'amdgpu driver is not loaded'; sleep 2; done"]
+        command: ["sh", "-c", "while [ ! -d /sys/module/gim ] && { [ ! -d /sys/class/kfd ] || [ ! -d /sys/module/amdgpu/drivers/ ]; }; do echo 'waiting for AMDGPU or GIM'; sleep 2; done"]
         securityContext:
           {{- toYaml .Values.kubeletPlugin.containers.init.securityContext | nindent 10 }}
         resources:
