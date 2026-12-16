@@ -179,8 +179,50 @@ func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topol
 	return topo, errors.Join(errs...)
 }
 
+// addAllocatableDevice inserts a device under its canonical name, returning an
+// error on a name collision instead of silently overwriting a device already
+// discovered under the same name.
+func addAllocatableDevice(devices AllocatableDevices, device *AllocatableDevice) error {
+	name := device.CanonicalName()
+	if existing, exists := devices[name]; exists {
+		return fmt.Errorf("duplicate device identity %q: already discovered as %s at %s, now %s at %s",
+			name, existing.Type(), existing.GetPCIAddress(), device.Type(), device.GetPCIAddress())
+	}
+	devices[name] = device
+	return nil
+}
+
+// classifyComputePartition reports whether t names a partition rather than a whole GPU.
+// An empty type means no partitioning support and spx is the single-partition mode, so
+// both are whole GPUs. A mode this driver does not know is an error: publishing it would
+// turn hardware state the driver cannot interpret into a schedulable device.
+func classifyComputePartition(t string) (bool, error) {
+	switch t {
+	case "", consts.ComputePartitionSPX:
+		return false, nil
+	case consts.ComputePartitionDPX, consts.ComputePartitionTPX,
+		consts.ComputePartitionQPX, consts.ComputePartitionCPX:
+		return true, nil
+	default:
+		return false, fmt.Errorf("unsupported compute partition mode %q", t)
+	}
+}
+
+// classifyMemoryPartition rejects a memory mode the driver cannot interpret. The kernel
+// reports UNKNOWN when it cannot read the mode, and pairing that with a known compute
+// mode would publish a profile like "dpx_unknown" for the scheduler to match on.
+func classifyMemoryPartition(t string) error {
+	switch t {
+	case consts.MemoryPartitionNPS1, consts.MemoryPartitionNPS2, consts.MemoryPartitionNPS3,
+		consts.MemoryPartitionNPS4, consts.MemoryPartitionNPS6, consts.MemoryPartitionNPS8:
+		return nil
+	default:
+		return fmt.Errorf("unsupported memory partition mode %q", t)
+	}
+}
+
 // getAMDGPUs is the source of the discovered GPU map; tests replace it.
-var getAMDGPUs = amdgpu.GetAMDGPUs
+var getAMDGPUs = amdgpu.GetSettledAMDGPUs
 
 // enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
 //
@@ -324,11 +366,25 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 			gpuIndex++
 		} else {
 			// Normal mode: discover devices as-is
-			if computePartitionType == consts.ComputePartitionSPX || computePartitionType == "" {
-				// This is a full AMD GPU (either explicitly "spx" or no partition support)
+			// The kernel reports UNKNOWN when it cannot read the mode, so the GPU may be whole
+			// or partitioned. Skip it rather than guess, or fail every GPU on the node.
+			isPartition, err := classifyComputePartition(computePartitionType)
+			if err != nil {
+				klog.Warningf("Skipping device %s: %v", pciAddr, err)
+				continue
+			}
+
+			if !isPartition {
+				// This is a full AMD GPU (either explicitly "spx" or no partition support).
+				// The memory mode only feeds the profile, and an SR-IOV VF can report UNKNOWN
+				// for good, so the GPU is still published, without a profile.
 				partitionProfile := ""
 				if computePartitionType != "" && memoryPartitionType != "" {
-					partitionProfile = fmt.Sprintf("%s_%s", computePartitionType, memoryPartitionType)
+					if err := classifyMemoryPartition(memoryPartitionType); err != nil {
+						klog.Warningf("Publishing device %s without a partition profile: %v", pciAddr, err)
+					} else {
+						partitionProfile = fmt.Sprintf("%s_%s", computePartitionType, memoryPartitionType)
+					}
 				}
 
 				amdGpuInfo := &AmdGpuInfo{
@@ -354,12 +410,19 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 				device := &AllocatableDevice{
 					AmdGpu: amdGpuInfo,
 				}
-				alldevices[device.CanonicalName()] = device
+				if err := addAllocatableDevice(alldevices, device); err != nil {
+					return nil, nil, nil, err
+				}
 
 				klog.Infof("Found full AMD GPU: %s, compute type: %s, memory type: %s",
 					device.CanonicalName(), computePartitionType, memoryPartitionType)
-			} else if computePartitionType != "" {
-				// This is a partition - create both parent GPU info and partition info
+			} else {
+				// This is a partition - create both parent GPU info and partition info.
+				// Its profile needs a memory mode the driver can interpret.
+				if err := classifyMemoryPartition(memoryPartitionType); err != nil {
+					klog.Warningf("Skipping partition %s: %v", pciAddr, err)
+					continue
+				}
 
 				// Create parent GPU info
 				parentGpuInfo := &AmdGpuInfo{
@@ -390,12 +453,12 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 				device := &AllocatableDevice{
 					AmdPartition: partitionInfo,
 				}
-				alldevices[device.CanonicalName()] = device
+				if err := addAllocatableDevice(alldevices, device); err != nil {
+					return nil, nil, nil, err
+				}
 
 				klog.Infof("Found AMD GPU partition: %s, compute type: %s, memory type: %s",
 					device.CanonicalName(), computePartitionType, memoryPartitionType)
-			} else {
-				klog.Warningf("Unknown compute partition type '%s' for device %s, skipping", computePartitionType, pciAddr)
 			}
 		}
 	}
