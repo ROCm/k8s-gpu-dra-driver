@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
+	"k8s.io/utils/ptr"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/featuregates"
@@ -73,6 +74,42 @@ func TestGetPcieInfoKeepsNUMAWhenPCIeRootFails(t *testing.T) {
 	require.NotEmpty(t, topo.numaNode.Name, "NUMA attribute should survive a PCIe-root failure")
 	require.NotNil(t, topo.numaNode.Value.IntValue)
 	assert.Equal(t, int64(7), *topo.numaNode.Value.IntValue)
+}
+
+func TestPartitionTopologyUsesParentPCIAddress(t *testing.T) {
+	const bdf = "0000:e3:00.0"
+	root := t.TempDir()
+	bus := filepath.Join(root, "bus", "pci", "devices")
+	gpu := filepath.Join(root, "devices", "pci0000:e0", bdf)
+	require.NoError(t, os.MkdirAll(bus, 0o755))
+	require.NoError(t, os.MkdirAll(gpu, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(gpu, "numa_node"), []byte("1\n"), 0o644))
+	require.NoError(t, os.Symlink("../../../devices/pci0000:e0/"+bdf, filepath.Join(bus, bdf)))
+
+	// Only the first partition is keyed by PCI address. The others use XCP platform names.
+	partition := func(card, render int) map[string]interface{} {
+		return map[string]interface{}{
+			"pciAddr": bdf, "card": card, "renderD": render,
+			"computePartitionType": "cpx", "memoryPartitionType": "nps1",
+			"kfdID": "123", "deviceID": "0x75a0", "driverVersion": "7.2.3",
+			"productName": "MI350P", "numaNode": 1, "vramBytes": uint64(1 << 30),
+		}
+	}
+	entries := map[string]map[string]interface{}{
+		bdf:            partition(1, 128),
+		"amdgpu_xcp_0": partition(2, 129),
+	}
+	devices, _, _ := enumerateAMDGPUs(entries, false, deviceattribute.WithFSFromRoot(root))
+	require.Len(t, devices, 2)
+	for _, name := range []string{"gpu-1-128", "gpu-2-129"} {
+		d := devices[name]
+		require.NotNil(t, d)
+		assert.Equal(t, bdf, d.GetPCIAddress(), name)
+		attrs := d.GetDevice().Attributes
+		assert.Equal(t, ptr.To(bdf), attrs["resource.kubernetes.io/pciBusID"].StringValue, name)
+		assert.Equal(t, ptr.To("pci0000:e0"), attrs["resource.kubernetes.io/pcieRoot"].StringValue, name)
+		assert.Equal(t, ptr.To(int64(1)), attrs["resource.kubernetes.io/numaNode"].IntValue, name)
+	}
 }
 
 func TestGetMemoryBytes(t *testing.T) {
