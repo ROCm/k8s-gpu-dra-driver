@@ -317,6 +317,40 @@ func TestPreparedDevicesGetDevices(t *testing.T) {
 	}
 }
 
+// After a reboot, startup recovers a partition share's reservation and slot
+// from the checkpoint. Preparing the claim again rebuilds its shares from the
+// allocation; they must find that reservation, so the share keeps its slot and
+// isn't counted twice.
+func TestPartitionSharesForClaim_KeepSlotRecoveredFromCheckpoint(t *testing.T) {
+	const addr = "0000:19:00.0"
+	allocatable := AllocatableDevices{
+		"gpu-0-cpx-nps1": {SyntheticPartition: &SyntheticPartitionDevice{
+			GPUIndex: 0, ComputePartition: consts.ComputePartitionCPX, MemoryPartition: consts.MemoryPartitionNPS1,
+			PartitionCount: 8, PCIAddress: addr,
+		}},
+	}
+	result := resourceapi.DeviceRequestAllocationResult{Request: "gpu", Driver: consts.DriverName, Pool: "node", Device: "gpu-0-cpx-nps1"}
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: "claim-uid"},
+		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+			Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{result}},
+		}},
+	}
+	ps := NewPartitionState(map[int]string{0: addr}, []int{0}, allocatable, false, nil)
+	ps.RecoverFromCheckpoint(consts.MemoryPartitionNPS1, map[int]string{0: consts.ComputePartitionCPX}, nil, nil,
+		map[int]map[string]int{0: {allocationResultKey("claim-uid", &result): 2}})
+
+	shares := partitionSharesForClaim(claim, allocatable, "node")
+	require.Len(t, shares, 1)
+	changed, err := ps.ReserveClaim("claim-uid", shares)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	slot, ok := ps.GetAssignedSlot(0, shares[0].ShareKey)
+	require.True(t, ok)
+	assert.Equal(t, 2, slot)
+	assert.Equal(t, 1, ps.totalAllocCount)
+}
+
 // TestPartitionSharesForClaim_DriverAndPoolMismatch guards the identity check
 // added to partitionSharesForClaim: a DRA device is identified by
 // (driver, pool, device), not device name alone. A same-named result from
