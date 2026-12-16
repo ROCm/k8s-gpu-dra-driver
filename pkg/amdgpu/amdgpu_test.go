@@ -19,6 +19,7 @@ package amdgpu
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -215,4 +216,29 @@ func TestResolveProductName_Cache(t *testing.T) {
 		}
 		assert.Equal(t, 0, *calls)
 	})
+}
+
+// A GPU already in DPX has two KFD nodes. Each reports its own XCCs.
+func TestGetTopologyInfoReadsXCCCount(t *testing.T) {
+	root := t.TempDir()
+	for node, properties := range map[string]string{
+		"1": "location_id 1280\ndomain 0\ndrm_render_minor 128\nnum_xcc 2\n",
+		"2": "location_id 1281\ndomain 0\ndrm_render_minor 129\nnum_xcc 2\n",
+		"3": "location_id 5376\ndomain 0\ndrm_render_minor 136\nnum_xcc 8\n",
+		"4": "location_id 9472\ndomain 0\ndrm_render_minor 144\n",
+	} {
+		dir := filepath.Join(root, "topology", "nodes", node)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "properties"), []byte(properties), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	topology := GetTopologyInfo(root)
+	for render, want := range map[int]int{128: 4, 129: 4, 136: 8, 144: 0} {
+		if got := topology[render].GPUXCCCount; got != want {
+			t.Errorf("renderD%d has %d XCCs, want %d", render, got, want)
+		}
+	}
 }
