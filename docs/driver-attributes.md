@@ -39,7 +39,9 @@ The following attributes are attached to each full GPU device:
   KFD's `gfx_target_version` (e.g., `gfx942` or `gfx1151`); omitted when KFD
   reports none. A gfx1250 at ASIC revision 0 (A0) is `gfx1250-strict`, as
   ROCm's runtime reports it unless `HSA_DISABLE_GFX12_STRICT=1`
-- `productName` (string): Product name (normalized)
+- `productName` (string): Product name (normalized). Read from sysfs
+  `product_name`, falling back to the AMD SMI market name when the sysfs value
+  is empty or missing. Spaces and `/` become `_` and parentheses are removed.
 - `driverVersion` (semver): Kernel driver version
 - `partitionProfile` (string): For platforms that support partitioning, the
   current compute+memory profile (e.g., `spx_nps1`); omitted on devices

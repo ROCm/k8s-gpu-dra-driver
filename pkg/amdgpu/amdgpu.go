@@ -27,9 +27,137 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/golang/glog"
+	klog "k8s.io/klog/v2"
+
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdsmi"
 )
+
+// marketNamesLookup returns AMD SMI market names keyed by lower-case PCI
+// address. It is a variable so tests can stub the cgo layer.
+var marketNamesLookup = amdsmi.MarketNames
+
+// marketNameCache holds the AMD SMI market names that have actually been
+// resolved (lower-case PCI address -> name) for the life of the process: names do
+// not change at runtime, and GetAMDGPUs runs on every auto-partition Prepare. A
+// GPU absent from the cache is a miss that a later pass retries; an empty or
+// partial lookup result is never treated as complete. The logged* sets make the
+// per-GPU log lines fire once per process.
+var marketNameCache struct {
+	mu         sync.Mutex
+	names      map[string]string
+	loggedInfo map[string]bool
+	loggedWarn map[string]bool
+}
+
+// resetMarketNameCache clears the process-wide cache; for tests.
+func resetMarketNameCache() {
+	marketNameCache.mu.Lock()
+	defer marketNameCache.mu.Unlock()
+	marketNameCache.names = nil
+	marketNameCache.loggedInfo = nil
+	marketNameCache.loggedWarn = nil
+}
+
+// marketNameSource is the per-discovery-pass front of marketNameCache. It
+// remembers that a lookup was already attempted in this pass, so a pass does at
+// most one AMD SMI lookup however many GPUs miss the cache. Create one per
+// GetAMDGPUs call; it is not shared across passes.
+type marketNameSource struct {
+	attempted bool
+	lastErr   error
+}
+
+// get returns the AMD SMI market name for pciAddr. A cache hit makes no lookup.
+// On a miss it does one lookup per pass and merges any non-empty names into the
+// cache; later misses in the same pass are answered without another lookup.
+// first reports whether this is the first time this GPU was resolved (or, on
+// error, failed to resolve) in this process, for log-once behaviour.
+func (m *marketNameSource) get(pciAddr string) (name string, first bool, err error) {
+	c := &marketNameCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := strings.ToLower(pciAddr)
+	if n := c.names[key]; n != "" {
+		return n, markOnce(&c.loggedInfo, key), nil
+	}
+	if !m.attempted {
+		m.attempted = true
+		names, lerr := marketNamesLookup()
+		m.lastErr = lerr
+		if lerr == nil {
+			if c.names == nil {
+				c.names = make(map[string]string, len(names))
+			}
+			for addr, n := range names {
+				if n != "" {
+					c.names[strings.ToLower(addr)] = n
+				}
+			}
+		}
+	}
+	if n := c.names[key]; n != "" {
+		return n, markOnce(&c.loggedInfo, key), nil
+	}
+	err = m.lastErr
+	if err == nil {
+		err = fmt.Errorf("AMD SMI reported no market name for %s", pciAddr)
+	}
+	return "", markOnce(&c.loggedWarn, key), err
+}
+
+// markOnce records key in set and reports whether it was newly added.
+func markOnce(set *map[string]bool, key string) bool {
+	if *set == nil {
+		*set = make(map[string]bool)
+	}
+	if (*set)[key] {
+		return false
+	}
+	(*set)[key] = true
+	return true
+}
+
+// normalizeProductName trims the name and rewrites it into the attribute form
+// (spaces and slashes to underscores, parentheses dropped). It mirrors the AMD
+// node labeller's "product-name" normalisation so the DRA attribute and the node
+// label agree; marketing names can contain a slash, e.g. "AMD Instinct MI250X / MI250".
+func normalizeProductName(name string) string {
+	replacer := strings.NewReplacer(" ", "_", "(", "", ")", "", "/", "_")
+	return replacer.Replace(strings.TrimSpace(name))
+}
+
+// resolveProductName returns the normalized product name for a GPU. sysfsName is
+// the raw content of the sysfs product_name file and sysfsErr the error from
+// reading it (nil when the read succeeded). sysfs is the primary source. Some
+// GPUs (e.g. MI350P) expose an empty product_name, so when it is missing or empty
+// the AMD SMI market name (cached per process, at most one lookup per pass via
+// smi) is used. A warning naming the GPU is logged
+// (once per GPU per process) only when both sources fail, in which case "" is
+// returned.
+func resolveProductName(pciAddr, sysfsName string, sysfsErr error, smi *marketNameSource) string {
+	if sysfsErr == nil {
+		if name := normalizeProductName(sysfsName); name != "" {
+			return name
+		}
+	}
+	reason := "empty"
+	if sysfsErr != nil {
+		reason = fmt.Sprintf("unreadable (%v)", sysfsErr)
+	}
+	name, first, err := smi.get(pciAddr)
+	if err != nil {
+		if first {
+			klog.Warningf("Could not determine product name for GPU %s: sysfs product_name is %s and AMD SMI market name lookup failed: %v", pciAddr, reason, err)
+		}
+		return ""
+	}
+	if first {
+		klog.Infof("sysfs product_name for GPU %s is %s, using AMD SMI market name %q", pciAddr, reason, name)
+	}
+	return normalizeProductName(name)
+}
 
 // GetDriverVersion reads the AMDGPU driver version from the amdgpu kernel
 // module. Reading /sys/module/amdgpu/version directly (rather than globbing
@@ -42,13 +170,13 @@ import (
 func GetDriverVersion() string {
 	b, err := os.ReadFile("/sys/module/amdgpu/version")
 	if err != nil {
-		glog.Warningf("Failed to read amdgpu module version: %s; driverVersion attribute will be omitted", err)
+		klog.Warningf("Failed to read amdgpu module version: %s; driverVersion attribute will be omitted", err)
 		return ""
 	}
 
 	driverVersion := strings.TrimSpace(string(b))
 	if driverVersion == "" {
-		glog.Warningf("amdgpu module reports no version string; driverVersion attribute will be omitted")
+		klog.Warningf("amdgpu module reports no version string; driverVersion attribute will be omitted")
 	}
 
 	return driverVersion
@@ -71,9 +199,12 @@ func SemverDriverVersion(version string) string {
 // GetAMDGPUs return a map of AMD GPU on a node identified by the part of the pci address
 func GetAMDGPUs() map[string]map[string]interface{} {
 	if _, err := os.Stat("/sys/module/amdgpu/drivers/"); err != nil {
-		glog.Warningf("amdgpu driver unavailable: %s", err)
+		klog.Warningf("amdgpu driver unavailable: %s", err)
 		return make(map[string]map[string]interface{})
 	}
+
+	// One AMD SMI lookup at most for this discovery pass.
+	smi := &marketNameSource{}
 
 	//ex: /sys/module/amdgpu/drivers/pci:amdgpu/0000:19:00.0
 	matches, _ := filepath.Glob("/sys/module/amdgpu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*")
@@ -100,29 +231,29 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		if data, err := os.ReadFile(computePartitionFile); err == nil {
 			computePartitionType = strings.ToLower(strings.TrimSpace(string(data)))
 		} else {
-			glog.Warningf("Failed to read 'current_compute_partition' file at %s: %s", computePartitionFile, err)
+			klog.Warningf("Failed to read 'current_compute_partition' file at %s: %s", computePartitionFile, err)
 		}
 
 		// Read the memory partition
 		if data, err := os.ReadFile(memoryPartitionFile); err == nil {
 			memoryPartitionType = strings.ToLower(strings.TrimSpace(string(data)))
 		} else {
-			glog.Warningf("Failed to read 'current_memory_partition' file at %s: %s", memoryPartitionFile, err)
+			klog.Warningf("Failed to read 'current_memory_partition' file at %s: %s", memoryPartitionFile, err)
 		}
 
 		if data, err := os.ReadFile(numaNodeFile); err == nil {
 			numaNodeStr := strings.TrimSpace(string(data))
 			numaNode, err = strconv.Atoi(numaNodeStr)
 			if err != nil {
-				glog.Warningf("Failed to convert 'numa_node' value to int: %s", err)
+				klog.Warningf("Failed to convert 'numa_node' value to int: %s", err)
 				continue
 			}
 		} else {
-			glog.Warningf("Failed to read 'numa_node' file at %s: %s", numaNodeFile, err)
+			klog.Warningf("Failed to read 'numa_node' file at %s: %s", numaNodeFile, err)
 			continue
 		}
 
-		glog.Info(path)
+		klog.V(4).Info(path)
 		devPaths, _ := filepath.Glob(path + "/drm/*")
 
 		for _, devPath := range devPaths {
@@ -142,14 +273,9 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		pciAddr := filepath.Base(path)
 
 		// Get product name
-		productName := ""
 		productNamePath := fmt.Sprintf("/sys/class/drm/card%d/device/product_name", card)
-		if b, err := os.ReadFile(productNamePath); err != nil {
-			glog.Warningf("Failed to read product name from %s: %s", productNamePath, err)
-		} else {
-			replacer := strings.NewReplacer(" ", "_", "(", "", ")", "")
-			productName = replacer.Replace(strings.TrimSpace(string(b)))
-		}
+		b, readErr := os.ReadFile(productNamePath)
+		productName := resolveProductName(pciAddr, string(b), readErr, smi)
 
 		sysfsDeviceID := GetDeviceID(fmt.Sprintf("card%d", card))
 
@@ -185,7 +311,7 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 	platformMatches, _ := filepath.Glob("/sys/devices/platform/amdgpu_xcp_*")
 
 	for _, path := range platformMatches {
-		glog.Info(path)
+		klog.V(4).Info(path)
 		devPaths, _ := filepath.Glob(path + "/drm/*")
 
 		computePartitionType, memoryPartitionType := "", ""
@@ -255,7 +381,7 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 
 		devices[filepath.Base(path)] = deviceInfo
 	}
-	glog.Infof("Devices map: %v", devices)
+	klog.V(4).Infof("Devices map: %v", devices)
 	return devices
 }
 
@@ -265,7 +391,7 @@ func GetDeviceID(cardName string) string {
 	sysfsDevicePath := "/sys/class/drm/" + cardName + "/device/device"
 	b, err := os.ReadFile(sysfsDevicePath)
 	if err != nil {
-		glog.Warningf("Failed to read device ID from %s: %s", sysfsDevicePath, err)
+		klog.Warningf("Failed to read device ID from %s: %s", sysfsDevicePath, err)
 		return ""
 	}
 	return strings.TrimSpace(string(b))
@@ -283,7 +409,7 @@ func AMDGPU(cardName string) bool {
 			return true
 		}
 	} else {
-		glog.Errorf("Error opening %s: %s", sysfsVendorPath, err)
+		klog.Errorf("Error opening %s: %s", sysfsVendorPath, err)
 	}
 	return false
 }
@@ -405,17 +531,17 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 	var err error
 
 	if nodeFiles, err = filepath.Glob(topoRoot + "/topology/nodes/*/properties"); err != nil {
-		glog.Fatalf("glob error: %s", err)
+		klog.Fatalf("glob error: %s", err)
 		return topologyInfoMap
 	}
 
 	for _, nodeFile := range nodeFiles {
-		glog.Info("Parsing " + nodeFile)
+		klog.V(4).Info("Parsing " + nodeFile)
 
 		// Parse render device minor number
 		renderMinor, e := ParseTopologyProperties(nodeFile, topoDrmRenderMinorRe)
 		if e != nil {
-			glog.Error(e)
+			klog.Error(e)
 			continue
 		}
 
@@ -426,14 +552,14 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		// Parse unique ID
 		locationId, e := ParseTopologyProperties(nodeFile, topoLocationIdRe)
 		if e != nil {
-			glog.Error(e)
+			klog.Error(e)
 			continue
 		}
 
 		// Parse domain
 		domain, e := ParseTopologyProperties(nodeFile, topoDomainRe)
 		if e != nil {
-			glog.Error(e)
+			klog.Error(e)
 			continue
 		}
 
@@ -445,21 +571,21 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		nodeIndex := filepath.Base(filepath.Dir(nodeFile))
 		nodeId, err := strconv.Atoi(nodeIndex)
 		if err != nil {
-			glog.Errorf("Failed to convert node index %s to int: %v", nodeIndex, err)
+			klog.Errorf("Failed to convert node index %s to int: %v", nodeIndex, err)
 			continue
 		}
 
 		// Parse SIMD count
 		simdCount, e := ParseTopologyProperties(nodeFile, topoSimdCountRe)
 		if e != nil {
-			glog.Warningf("Failed to parse simd_count from %s: %v", nodeFile, e)
+			klog.Warningf("Failed to parse simd_count from %s: %v", nodeFile, e)
 			simdCount = 0 // Default to 0 if not available
 		}
 
 		// Parse SIMD per CU
 		simdPerCU, e := ParseTopologyProperties(nodeFile, topoSimdPerCuRe)
 		if e != nil {
-			glog.Warningf("Failed to parse simd_per_cu from %s: %v", nodeFile, e)
+			klog.Warningf("Failed to parse simd_per_cu from %s: %v", nodeFile, e)
 			simdPerCU = 1 // Default to 1 to avoid division by zero
 		}
 
@@ -474,20 +600,20 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		vramPropertiesPath := fmt.Sprintf("%s/topology/nodes/%d/mem_banks/0/properties", topoRoot, nodeId)
 		vramSize, e := ParseTopologyProperties(vramPropertiesPath, topoSizeInBytesRe)
 		if e != nil {
-			glog.Warningf("Failed to parse VRAM size from %s: %v", vramPropertiesPath, e)
+			klog.Warningf("Failed to parse VRAM size from %s: %v", vramPropertiesPath, e)
 			// VRAM parsing failed, continue with 0
 		} else {
 			vramBytes = uint64(vramSize)
-			glog.Infof("Found VRAM size: %d bytes for renderD%d", vramBytes, renderMinor)
+			klog.V(4).Infof("Found VRAM size: %d bytes for renderD%d", vramBytes, renderMinor)
 		}
 
 		gfxTargetVersion, e := ParseTopologyProperties(nodeFile, topoGfxTargetVersionRe)
 		if e != nil {
-			glog.Warningf("Failed to parse gfx_target_version from %s: %v", nodeFile, e)
+			klog.Warningf("Failed to parse gfx_target_version from %s: %v", nodeFile, e)
 		}
 		capability, e := ParseTopologyProperties(nodeFile, topoCapabilityRe)
 		if e != nil {
-			glog.Warningf("Failed to parse capability from %s: %v", nodeFile, e)
+			klog.Warningf("Failed to parse capability from %s: %v", nodeFile, e)
 		}
 		asicRevision := capability >> 22 & 0xf // HSA_CAP_ASIC_REVISION_MASK
 
