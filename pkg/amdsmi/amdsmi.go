@@ -271,6 +271,8 @@ func computePartitionToC(mode string) (C.amdsmi_compute_partition_type_t, error)
 		return C.AMDSMI_COMPUTE_PARTITION_SPX, nil
 	case "DPX":
 		return C.AMDSMI_COMPUTE_PARTITION_DPX, nil
+	case "TPX":
+		return C.AMDSMI_COMPUTE_PARTITION_TPX, nil
 	case "QPX":
 		return C.AMDSMI_COMPUTE_PARTITION_QPX, nil
 	case "CPX":

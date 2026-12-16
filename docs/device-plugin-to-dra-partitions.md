@@ -144,7 +144,7 @@ A ready-to-run example lives at
   request arises — the DRA claim above is the supported path.
 - **Requesting multiple partitions.** The `partitions` capacity on a device is
   consumable: several claims can share one partition configuration on the same GPU
-  up to the partition count (e.g. 8 for CPX). See
+  up to the count in the GPU’s profile (for example, four CPX shares on MI350P). See
   [Capacity values for auto-partition devices](driver-attributes.md#capacity-values-for-auto-partition-devices).
 
 ## See also

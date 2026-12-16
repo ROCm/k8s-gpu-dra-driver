@@ -188,6 +188,7 @@ func TestWholeGPUBaselineUnreadableShares(t *testing.T) {
 // shaped GPU maps through enumerateAllPossibleDevices and checks the synthetic
 // devices advertise identical per-partition numbers.
 func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350XProfiles})
 	const pci = "0000:19:00.0"
 	const whole = uint64(309220868096)
 	parentEntry := func(simd, cu int, vram uint64) map[string]interface{} {
@@ -217,7 +218,7 @@ func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
 	}
 	partitioned := run(cpx)
 
-	require.Len(t, spx, len(consts.ValidPartitionConfigs))
+	require.Len(t, spx, len(mi350XProfiles))
 	require.Len(t, partitioned, len(spx))
 	for name, want := range spx {
 		got, ok := partitioned[name]

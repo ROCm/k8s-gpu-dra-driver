@@ -38,8 +38,10 @@ import (
 	"sort"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdsmi"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/featuregates"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	klog "k8s.io/klog/v2"
 )
@@ -180,6 +182,28 @@ func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topol
 
 // getAMDGPUs is the source of the discovered GPU map; tests replace it.
 var getAMDGPUs = amdgpu.GetAMDGPUs
+var initPartitionConfigs = amdsmi.InitPartitionConfigs
+
+// ApplyPartition changes memory mode on every partitionable GPU. Intersect
+// their memory modes, keeping each GPU's own compute/memory pairs intact.
+func commonMemoryModes(configs map[int][]consts.PartitionConfig) sets.Set[string] {
+	var common sets.Set[string]
+	for _, gpu := range configs {
+		if gpu == nil { // Whole GPUs do not participate in the reload.
+			continue
+		}
+		modes := sets.New[string]()
+		for _, cfg := range gpu {
+			modes.Insert(cfg.Memory)
+		}
+		if common == nil {
+			common = modes
+		} else {
+			common = common.Intersection(modes)
+		}
+	}
+	return common
+}
 
 // enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
 //
@@ -200,36 +224,38 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 	// Sort PCI addresses for deterministic GPU index assignment
 	// (needed for synthetic-partition mode, but harmless in normal mode)
 	pciAddrs := make([]string, 0, len(allAMDGPUs))
-	for pciAddr := range allAMDGPUs {
-		pciAddrs = append(pciAddrs, pciAddr)
+	for key, gpu := range allAMDGPUs {
+		// Keep XCP children in allAMDGPUs for wholeGPUBaseline, but bind
+		// and query only the physical PCI devices when auto-partitioning.
+		if enableSyntheticPartition && gpu["pciAddr"] != key {
+			continue
+		}
+		pciAddrs = append(pciAddrs, key)
 	}
 	sort.Strings(pciAddrs)
 
 	var gpuPCIAddresses map[int]string
 	var partitionableGPUs []int
-	gpuIndex := 0
-
+	var configs map[int][]consts.PartitionConfig
+	var memoryModes sets.Set[string]
 	if enableSyntheticPartition {
-		gpuPCIAddresses = make(map[int]string)
+		gpuPCIAddresses = make(map[int]string, len(pciAddrs))
+		for idx, addr := range pciAddrs {
+			gpuPCIAddresses[idx] = addr
+		}
+		var err error
+		configs, err = initPartitionConfigs(gpuPCIAddresses)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		memoryModes = commonMemoryModes(configs)
+		if memoryModes != nil && len(memoryModes) == 0 {
+			return nil, nil, nil, fmt.Errorf("no common memory mode across partitionable GPUs")
+		}
 	}
 
-	for _, pciAddr := range pciAddrs {
+	for gpuIndex, pciAddr := range pciAddrs {
 		gpuInfoMap := allAMDGPUs[pciAddr]
-
-		// In synthetic-partition mode the driver owns partitioning and advertises
-		// from the physical-GPU baseline. When a GPU is already partitioned (CPX/DPX),
-		// amdgpu exposes each compute sub-partition as its own KFD entry (keyed by an
-		// amdgpu_xcp_* platform path whose pciAddr points at the parent). Counting
-		// those as separate GPUs multiplies the advertised device count and overruns
-		// the ResourceSlice limits (max 64 devices / 8 shared counters). Skip such
-		// sub-partition entries: a physical GPU's map key equals its own pciAddr,
-		// whereas a sub-partition's key (amdgpu_xcp_N) does not.
-		if enableSyntheticPartition {
-			if entryPciAddr, ok := gpuInfoMap["pciAddr"].(string); ok && entryPciAddr != pciAddr {
-				klog.Infof("Skipping sub-partition entry %q (parent GPU %s) for synthetic-partition discovery", pciAddr, entryPciAddr)
-				continue
-			}
-		}
 
 		topo, err := getPcieInfo(pciAddr)
 		if err != nil {
@@ -255,12 +281,11 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 			var totalMemory uint64
 			simdUnits, computeUnits, totalMemory = wholeGPUBaseline(allAMDGPUs, pciAddr)
 
-			// Record PCI address for this GPU index (needed for amd-smi targeting)
-			gpuPCIAddresses[gpuIndex] = pciAddr
-
-			supportsPartitioning := computePartitionType != ""
-
-			if !supportsPartitioning {
+			gpuConfigs, found := configs[gpuIndex]
+			if !found || (gpuConfigs == nil && gpuInfoMap["computeModeMissing"] != true) {
+				return nil, nil, nil, fmt.Errorf("no AMD SMI partition profiles for GPU %d (%s), cannot confirm whole-GPU mode", gpuIndex, pciAddr)
+			}
+			if gpuConfigs == nil {
 				// GPU doesn't support partitioning - advertise as a normal full GPU
 				amdGpuInfo := &AmdGpuInfo{
 					PCIAddress:       pciAddr,
@@ -284,14 +309,16 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 				alldevices[device.CanonicalName()] = device
 				klog.Infof("GPU %d (%s) does not support partitioning, advertising as normal GPU: %s",
 					gpuIndex, pciAddr, device.CanonicalName())
-				gpuIndex++
 				continue
 			}
 
 			partitionableGPUs = append(partitionableGPUs, gpuIndex)
 
 			// Generate virtual partition devices for each valid compute+memory combination
-			for _, cfg := range consts.ValidPartitionConfigs {
+			for _, cfg := range gpuConfigs {
+				if !memoryModes.Has(cfg.Memory) {
+					continue
+				}
 				apDevice := &SyntheticPartitionDevice{
 					GPUIndex:         gpuIndex,
 					ComputePartition: cfg.Compute,
@@ -317,8 +344,6 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 					device.CanonicalName(), gpuIndex, fmt.Sprintf("%s-%s", cfg.Compute, cfg.Memory),
 					cfg.PartitionCount, apDevice.MemoryBytes/(1024*1024))
 			}
-
-			gpuIndex++
 		} else {
 			// Normal mode: discover devices as-is
 			if computePartitionType == consts.ComputePartitionSPX || computePartitionType == "" {

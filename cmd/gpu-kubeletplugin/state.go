@@ -984,7 +984,7 @@ func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) 
 	}
 
 	// Re-enumerate GPUs to find current device nodes after partitioning
-	allGPUs := amdgpu.GetAMDGPUs()
+	allGPUs := getAMDGPUs()
 
 	// Look up the PCI address for this GPU index
 	var gpuPCIAddr string
@@ -998,19 +998,18 @@ func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) 
 		return 0, 0, fmt.Errorf("partition state not available for partition device discovery")
 	}
 
+	// GetAMDGPUs re-reads current_compute_partition after ApplyPartition.
+	// A successful write alone does not prove that the requested mode took effect.
+	parent := allGPUs[gpuPCIAddr]
+	actual, _ := parent["computePartitionType"].(string)
+	if actual == "" {
+		return 0, 0, fmt.Errorf("GPU %d (%s) requested compute mode %q, current_compute_partition unreadable", gpuIndex, gpuPCIAddr, computeMode)
+	}
+	if actual != computeMode {
+		return 0, 0, fmt.Errorf("GPU %d (%s) requested compute mode %q, observed %q", gpuIndex, gpuPCIAddr, computeMode, actual)
+	}
 	if computeMode == consts.ComputePartitionSPX {
-		// SPX mode - use the physical GPU's card/renderD directly
-		for _, gpuInfoMap := range allGPUs {
-			pciAddr := gpuInfoMap["pciAddr"].(string)
-			cpt := gpuInfoMap["computePartitionType"].(string)
-			if pciAddr == gpuPCIAddr && (cpt == consts.ComputePartitionSPX || cpt == "") {
-				card = gpuInfoMap["card"].(int)
-				renderD = gpuInfoMap["renderD"].(int)
-				klog.Infof("Auto-partition SPX device %s mapped to card=%d renderD=%d", deviceName, card, renderD)
-				return card, renderD, nil
-			}
-		}
-		return 0, 0, fmt.Errorf("could not find SPX device nodes for GPU %d (PCI: %s)", gpuIndex, gpuPCIAddr)
+		return parent["card"].(int), parent["renderD"].(int), nil
 	}
 
 	// Collect partitions belonging to this GPU
@@ -1023,7 +1022,7 @@ func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) 
 	for _, gpuInfoMap := range allGPUs {
 		pciAddr := gpuInfoMap["pciAddr"].(string)
 		cpt := gpuInfoMap["computePartitionType"].(string)
-		if pciAddr == gpuPCIAddr && cpt != "" && cpt != consts.ComputePartitionSPX {
+		if pciAddr == gpuPCIAddr && cpt == computeMode {
 			partitions = append(partitions, partitionDev{
 				card:    gpuInfoMap["card"].(int),
 				renderD: gpuInfoMap["renderD"].(int),
@@ -1050,9 +1049,9 @@ func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) 
 		return 0, 0, fmt.Errorf("no partition slot reserved for share %q on GPU %d", shareKey, gpuIndex)
 	}
 
-	if slot >= len(partitions) {
-		return 0, 0, fmt.Errorf("partition slot %d exceeds available partitions %d for GPU %d",
-			slot, len(partitions), gpuIndex)
+	if slot < 0 || slot >= len(partitions) {
+		return 0, 0, fmt.Errorf("partition slot %d unavailable for GPU %d (%s) in %s mode, found %d partitions",
+			slot, gpuIndex, gpuPCIAddr, computeMode, len(partitions))
 	}
 
 	card = partitions[slot].card

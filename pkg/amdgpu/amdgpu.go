@@ -227,10 +227,13 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		computePartitionType, memoryPartitionType := "", ""
 		var numaNode int
 
-		// Read the compute partition
+		// Only a missing control confirms a non-partitionable GPU. A read
+		// failure during reload must not be mistaken for lack of support.
+		computeModeMissing := false
 		if data, err := os.ReadFile(computePartitionFile); err == nil {
 			computePartitionType = strings.ToLower(strings.TrimSpace(string(data)))
 		} else {
+			computeModeMissing = os.IsNotExist(err)
 			klog.Warningf("Failed to read 'current_compute_partition' file at %s: %s", computePartitionFile, err)
 		}
 
@@ -288,6 +291,7 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 			"pciAddr":              pciAddr,
 			"driverVersion":        globalDriverVersion,
 			"computePartitionType": computePartitionType,
+			"computeModeMissing":   computeModeMissing,
 			"memoryPartitionType":  memoryPartitionType,
 			"numaNode":             numaNode,
 			"nodeId":               nodeId,
