@@ -209,10 +209,16 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 				checkpoint.V1.AssignedSlots,
 			)
 		}
-		if state.recoverVfioConversions(checkpoint.V1.VfioConversions) {
+		changed := state.recoverVfioConversions(checkpoint.V1.VfioConversions)
+		if changed {
 			state.saveVfioConversions(checkpoint)
+		}
+		if state.recordCurrentBoot(checkpoint.V1.PreparedClaims) {
+			changed = true
+		}
+		if changed {
 			if err := state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-				klog.Warningf("Failed to remove stale VFIO conversion intents from checkpoint: %v", err)
+				klog.Warningf("Failed to update the checkpoint after recovery: %v", err)
 			}
 		}
 		return state, nil
@@ -398,6 +404,35 @@ func (s *DeviceState) preparedThisBoot(claimUID string, devices PreparedDevices)
 		}
 	}
 	return s.cdi.ClaimSpecFileExists(claimUID)
+}
+
+// recordCurrentBoot fills in the boot ID and PCI address of claims checkpointed
+// by a driver that didn't record them, when their CDI spec shows they were
+// prepared in this boot, so their device names haven't moved. A later reboot
+// then checks them like any other claim. It reports whether any claim changed.
+func (s *DeviceState) recordCurrentBoot(claims PreparedClaims) bool {
+	changed := false
+	for claimUID, devices := range claims {
+		if len(devices) == 0 || slices.ContainsFunc(devices, func(d *PreparedDevice) bool { return d.BootID != "" }) {
+			continue
+		}
+		thisBoot, err := s.cdi.ClaimSpecFileExists(claimUID)
+		if err != nil {
+			klog.Warningf("Unable to check the CDI spec file of claim %s: %v", claimUID, err)
+			continue
+		}
+		if !thisBoot {
+			continue
+		}
+		for _, device := range devices {
+			device.BootID = s.bootID
+			if allocDev := s.allocatable[device.DeviceName]; allocDev != nil {
+				device.PCIAddress = allocDev.GetPCIAddress()
+			}
+		}
+		changed = true
+	}
+	return changed
 }
 
 // restoreClaimSpecFile returns the devices of a claim prepared in this boot,

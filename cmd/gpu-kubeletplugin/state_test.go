@@ -1055,6 +1055,44 @@ func TestPrepare_ClaimFromEarlierBootFailsWhenDeviceMoved(t *testing.T) {
 	assert.Empty(t, claimSpecFiles(t, cdiRoot))
 }
 
+// A claim checkpointed by a driver that predates boot IDs records neither a
+// boot ID nor a PCI address. Startup records both while the claim's spec shows
+// it is from this boot, so after the next reboot a device name that now refers
+// to another GPU fails Prepare instead of being prepared by name.
+func TestRecordCurrentBoot_ClaimFromOlderDriverIsCheckedAfterReboot(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	claim := checkpointClaim(t, state, "claim-uid", preparedGPU("gpu-1-128", "", 1, 128))
+	cp := readCheckpoint(t, state)
+	require.NoError(t, state.cdi.CreateClaimSpecFile("claim-uid", cp.V1.PreparedClaims["claim-uid"]))
+
+	require.True(t, state.recordCurrentBoot(cp.V1.PreparedClaims))
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+	recorded := readCheckpoint(t, state).V1.PreparedClaims["claim-uid"][0]
+	assert.Equal(t, thisBoot, recorded.BootID)
+	assert.Equal(t, "0000:c3:00.0", recorded.PCIAddress)
+
+	require.NoError(t, state.cdi.DeleteClaimSpecFile("claim-uid"))
+	state.bootID = "boot-3"
+	state.allocatable["gpu-1-128"].AmdGpu.PCIAddress = "0000:c4:00.0"
+	_, err := state.Prepare(claim)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "0000:c3:00.0")
+	assert.Contains(t, err.Error(), "0000:c4:00.0")
+	assert.Empty(t, claimSpecFiles(t, cdiRoot))
+}
+
+// Without its spec, a claim from an older driver can't be placed in this boot,
+// so startup leaves it to be prepared again by name.
+func TestRecordCurrentBoot_LeavesClaimWithoutSpec(t *testing.T) {
+	state, _ := newCheckpointedState(t)
+	checkpointClaim(t, state, "claim-uid", preparedGPU("gpu-1-128", "", 1, 128))
+	cp := readCheckpoint(t, state)
+
+	assert.False(t, state.recordCurrentBoot(cp.V1.PreparedClaims))
+	assert.Empty(t, cp.V1.PreparedClaims["claim-uid"][0].BootID)
+	assert.Empty(t, cp.V1.PreparedClaims["claim-uid"][0].PCIAddress)
+}
+
 // A reboot resets partition modes, so a partition share from an earlier boot
 // goes through ApplyPartition again instead of being served from the
 // checkpoint. Here no GPU can be partitioned, so the apply fails.
