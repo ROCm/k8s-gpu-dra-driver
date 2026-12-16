@@ -848,7 +848,7 @@ func TestPrepare_VfioClaimFromEarlierBootIsConfiguredAgain(t *testing.T) {
 				BootID: bootID,
 			}
 			if bootID != "" {
-				stale.PCIAddress = convertAddr
+				stale.Identity = convertAddr
 			}
 			cp := newCheckpoint()
 			cp.V1.PreparedClaims["claim-uid"] = PreparedDevices{stale}
@@ -877,7 +877,7 @@ func TestPrepare_VfioClaimFromEarlierBootIsConfiguredAgain(t *testing.T) {
 			require.NoError(t, state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp))
 			require.Len(t, cp.V1.PreparedClaims["claim-uid"], 1)
 			assert.Equal(t, thisBoot, cp.V1.PreparedClaims["claim-uid"][0].BootID)
-			assert.Equal(t, convertAddr, cp.V1.PreparedClaims["claim-uid"][0].PCIAddress)
+			assert.Equal(t, convertAddr, cp.V1.PreparedClaims["claim-uid"][0].Identity)
 			assert.Contains(t, cp.V1.VfioConversions["claim-uid"], "gpu-0-128")
 		})
 	}
@@ -896,9 +896,9 @@ func TestUnprepare_ClaimFromEarlierBootLeavesRenamedDeviceAlone(t *testing.T) {
 
 	cp := readCheckpoint(t, state)
 	cp.V1.PreparedClaims["claim-old"] = PreparedDevices{{
-		Device:     drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: "gpu-0-128"},
-		BootID:     earlierBoot,
-		PCIAddress: "0000:0c:00.0",
+		Device:   drapbv1.Device{RequestNames: []string{"gpu"}, PoolName: "node", DeviceName: "gpu-0-128"},
+		BootID:   earlierBoot,
+		Identity: "0000:0c:00.0",
 	}}
 	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
 
@@ -1045,13 +1045,30 @@ func TestPrepare_PartitionShareFromThisBootRewritesSlotName(t *testing.T) {
 func TestPrepare_ClaimFromEarlierBootFailsWhenDeviceMoved(t *testing.T) {
 	state, cdiRoot := newCheckpointedState(t)
 	device := preparedGPU("gpu-1-128", earlierBoot, 1, 128)
-	device.PCIAddress = "0000:c4:00.0"
+	device.Identity = "0000:c4:00.0"
 	claim := checkpointClaim(t, state, "claim-uid", device)
 
 	_, err := state.Prepare(claim)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "0000:c4:00.0")
 	assert.Contains(t, err.Error(), "0000:c3:00.0")
+	assert.Empty(t, claimSpecFiles(t, cdiRoot))
+}
+
+// A partition and the whole GPU share a PCI address. A claim on a CPX
+// partition whose GPU comes back in SPX, where the same name is now the whole
+// GPU, must fail Prepare too.
+func TestPrepare_PartitionFromEarlierBootFailsWhenProfileChanged(t *testing.T) {
+	state, cdiRoot := newCheckpointedState(t)
+	device := preparedGPU("gpu-1-128", earlierBoot, 1, 128)
+	device.Identity = "0000:c3:00.0 cpx_nps1"
+	claim := checkpointClaim(t, state, "claim-uid", device)
+	state.allocatable["gpu-1-128"].AmdGpu.PartitionProfile = "spx_nps1"
+
+	_, err := state.Prepare(claim)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "0000:c3:00.0 cpx_nps1")
+	assert.Contains(t, err.Error(), "0000:c3:00.0 spx_nps1")
 	assert.Empty(t, claimSpecFiles(t, cdiRoot))
 }
 
@@ -1069,7 +1086,7 @@ func TestRecordCurrentBoot_ClaimFromOlderDriverIsCheckedAfterReboot(t *testing.T
 	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
 	recorded := readCheckpoint(t, state).V1.PreparedClaims["claim-uid"][0]
 	assert.Equal(t, thisBoot, recorded.BootID)
-	assert.Equal(t, "0000:c3:00.0", recorded.PCIAddress)
+	assert.Equal(t, "0000:c3:00.0", recorded.Identity)
 
 	require.NoError(t, state.cdi.DeleteClaimSpecFile("claim-uid"))
 	state.bootID = "boot-3"
@@ -1090,7 +1107,7 @@ func TestRecordCurrentBoot_LeavesClaimWithoutSpec(t *testing.T) {
 
 	assert.False(t, state.recordCurrentBoot(cp.V1.PreparedClaims))
 	assert.Empty(t, cp.V1.PreparedClaims["claim-uid"][0].BootID)
-	assert.Empty(t, cp.V1.PreparedClaims["claim-uid"][0].PCIAddress)
+	assert.Empty(t, cp.V1.PreparedClaims["claim-uid"][0].Identity)
 }
 
 // A reboot resets partition modes, so a partition share from an earlier boot
@@ -1110,7 +1127,7 @@ func TestPrepare_PartitionShareFromEarlierBootAppliesPartitionAgain(t *testing.T
 	slot := 2
 	device := preparedGPU("gpu-0-cpx-nps1", earlierBoot, 5, 133)
 	device.PartitionSlot = &slot
-	device.PCIAddress = addr
+	device.Identity = addr
 	claim := checkpointClaim(t, state, "claim-uid", device)
 
 	_, err := state.Prepare(claim)

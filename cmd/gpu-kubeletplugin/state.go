@@ -87,9 +87,9 @@ type PreparedDevice struct {
 	// VFIO binding, and partition mode do not outlive that boot.
 	BootID string `json:"bootID,omitempty"`
 
-	// PCIAddress is the GPU the device name referred to when it was prepared.
-	// Device names follow enumeration order, which can change across a reboot.
-	PCIAddress string `json:"pciAddress,omitempty"`
+	// Identity is the device the name referred to when it was prepared (see
+	// AllocatableDevice.Identity).
+	Identity string `json:"identity,omitempty"`
 }
 
 func (pds PreparedDevices) GetDevices() []*drapbv1.Device {
@@ -257,10 +257,10 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		for _, device := range prepared {
 			current := ""
 			if allocDev := s.allocatable[device.DeviceName]; allocDev != nil {
-				current = allocDev.GetPCIAddress()
+				current = allocDev.Identity()
 			}
-			if device.PCIAddress != "" && current != device.PCIAddress {
-				return nil, fmt.Errorf("device %s of claim %s was the GPU at %s before the node rebooted, and is now %q", device.DeviceName, claimUID, device.PCIAddress, current)
+			if device.Identity != "" && current != device.Identity {
+				return nil, fmt.Errorf("device %s of claim %s was %s before the node rebooted, and is now %q", device.DeviceName, claimUID, device.Identity, current)
 			}
 		}
 		klog.Infof("Claim %s was prepared before the node rebooted; preparing it again", claimUID)
@@ -406,7 +406,7 @@ func (s *DeviceState) preparedThisBoot(claimUID string, devices PreparedDevices)
 	return s.cdi.ClaimSpecFileExists(claimUID)
 }
 
-// recordCurrentBoot fills in the boot ID and PCI address of claims checkpointed
+// recordCurrentBoot fills in the boot ID and identity of claims checkpointed
 // by a driver that didn't record them, when their CDI spec shows they were
 // prepared in this boot, so their device names haven't moved. A later reboot
 // then checks them like any other claim. It reports whether any claim changed.
@@ -427,7 +427,7 @@ func (s *DeviceState) recordCurrentBoot(claims PreparedClaims) bool {
 		for _, device := range devices {
 			device.BootID = s.bootID
 			if allocDev := s.allocatable[device.DeviceName]; allocDev != nil {
-				device.PCIAddress = allocDev.GetPCIAddress()
+				device.Identity = allocDev.Identity()
 			}
 		}
 		changed = true
@@ -879,7 +879,7 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 				BootID:         s.bootID,
 			}
 			if allocDev := s.allocatable[result.Device]; allocDev != nil {
-				device.PCIAddress = allocDev.GetPCIAddress()
+				device.Identity = allocDev.Identity()
 			}
 
 			// Record the partition slot so the CDI device name is unique per share
@@ -909,8 +909,8 @@ func (s *DeviceState) unprepareDevices(claimUID string, devices PreparedDevices)
 		}
 		// After a reboot the name can belong to another GPU, which this claim
 		// must not touch; the GPU it held was reset by the reboot.
-		if device.PCIAddress != "" && allocDev.GetPCIAddress() != device.PCIAddress {
-			klog.Infof("Skipping teardown of %s for claim %s: it was the GPU at %s and is now %s", device.DeviceName, claimUID, device.PCIAddress, allocDev.GetPCIAddress())
+		if device.Identity != "" && allocDev.Identity() != device.Identity {
+			klog.Infof("Skipping teardown of %s for claim %s: it was %s and is now %s", device.DeviceName, claimUID, device.Identity, allocDev.Identity())
 			continue
 		}
 		if allocDev.Type() == consts.VfioDeviceType && allocDev.Vfio != nil {
