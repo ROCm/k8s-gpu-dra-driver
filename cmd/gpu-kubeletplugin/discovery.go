@@ -33,6 +33,7 @@ limitations under the License.
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"sort"
@@ -231,7 +232,9 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 			}
 		}
 
-		topo, err := getPcieInfo(pciAddr)
+		// A partition is keyed by its amdgpu_xcp platform node; its PCI identity is the parent's.
+		bdf, _ := gpuInfoMap["pciAddr"].(string)
+		topo, err := getPcieInfo(cmp.Or(bdf, pciAddr))
 		if err != nil {
 			klog.Warning(err.Error())
 		}
