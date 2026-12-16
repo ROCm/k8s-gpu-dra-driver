@@ -212,6 +212,7 @@ func newVFIOSibling(gpu *AmdGpuInfo) *AllocatableDevice {
 		IOMMUGroup:         iommuGroup,
 		pciBusIDAttr:       gpu.pciBusIDAttr,
 		pcieRootAttr:       gpu.pcieRootAttr,
+		numaNodeAttr:       gpu.numaNodeAttr,
 		MemoryBytes:        gpu.MemoryBytes,
 		ComputeUnits:       gpu.ComputeUnits,
 		SimdUnits:          gpu.SimdUnits,

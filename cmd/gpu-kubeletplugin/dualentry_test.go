@@ -35,10 +35,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
+	"k8s.io/utils/ptr"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 )
 
@@ -174,6 +176,10 @@ func TestNewVFIOSibling(t *testing.T) {
 	gpu := &AmdGpuInfo{
 		PCIAddress: pci, DeviceID: "0x74a1", ProductName: "MI300X", NumaNode: 1,
 		MemoryBytes: 192 << 30, ComputeUnits: 304, SimdUnits: 1216,
+		numaNodeAttr: deviceattribute.DeviceAttribute{
+			Name:  "resource.kubernetes.io/numaNode",
+			Value: resourceapi.DeviceAttribute{IntValue: ptr.To(int64(1))},
+		},
 	}
 	dev := newVFIOSibling(gpu)
 	require.NotNil(t, dev.Vfio)
@@ -185,6 +191,9 @@ func TestNewVFIOSibling(t *testing.T) {
 	assert.Equal(t, gpu.MemoryBytes, v.MemoryBytes)
 	assert.Equal(t, gpu.ComputeUnits, v.ComputeUnits)
 	assert.Equal(t, gpu.SimdUnits, v.SimdUnits)
+	// A claim selecting on the standard NUMA attribute must match both entries.
+	numa := gpu.numaNodeAttr.Name
+	assert.Equal(t, gpu.GetDevice().Attributes[numa], dev.GetDevice().Attributes[numa])
 }
 
 // TestPrepareUnprepare_DirectVFIOSibling claims a GPU's type=vfio sibling
