@@ -227,3 +227,32 @@ func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
 		assert.Equal(t, want.SyntheticPartition.ComputeUnits, got.SyntheticPartition.ComputeUnits, name)
 	}
 }
+
+// Platform partitions are keyed by their amdgpu_xcp node rather than a PCI address, so
+// their PCI identity has to come from the parent's address in the map, not from the key.
+func TestEnumeratePartitionsUseParentPCIAddress(t *testing.T) {
+	const pci = "0000:19:00.0"
+	entry := func(card, render int) map[string]any {
+		return map[string]any{
+			"card": card, "renderD": render, "kfdID": "1", "deviceID": "0x74a1",
+			"driverVersion": "6.14.0", "productName": "MI300X", "numaNode": 0,
+			"pciAddr": pci, "computePartitionType": "cpx", "memoryPartitionType": "nps1",
+		}
+	}
+	gpus := map[string]map[string]any{pci: entry(1, 128)}
+	for i := range 3 {
+		gpus[fmt.Sprintf("amdgpu_xcp_%d", 30+i)] = entry(2+i, 129+i)
+	}
+	orig := getAMDGPUs
+	getAMDGPUs = func() map[string]map[string]any { return gpus }
+	t.Cleanup(func() { getAMDGPUs = orig })
+
+	devs, _, _, err := enumerateAllPossibleDevices(false)
+	require.NoError(t, err)
+
+	require.Len(t, devs, 4)
+	for name, d := range devs {
+		require.NotNil(t, d.AmdPartition, name)
+		assert.Equal(t, pci, d.AmdPartition.Parent.PCIAddress, name)
+	}
+}
