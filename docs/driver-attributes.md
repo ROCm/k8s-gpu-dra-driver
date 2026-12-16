@@ -237,8 +237,8 @@ This mode requires Kubernetes 1.36+ with DRA beta features enabled.
    - `spx-nps1` -- full GPU (1 partition)
    - `dpx-nps1`, `dpx-nps2` -- dual partition (2 partitions)
    - `qpx-nps1` -- quad partition (4 partitions)
-   - `cpx-nps1` -- 8-way compute partition, single memory domain
-   - `cpx-nps4` -- 8-way compute partition, 4-way memory domain
+   - `cpx-nps1` -- one compute partition per XCC, single memory domain
+   - `cpx-nps4` -- one compute partition per XCC, 4-way memory domain
 3. When a ResourceClaim is allocated and prepared, the driver calls `amd-smi`
    to set the requested compute and memory partition modes on the physical GPU.
 4. Per-GPU shared counters (mutex) prevent conflicting partition modes from
@@ -280,7 +280,10 @@ devices to maintain compatibility with existing selectors:
 ### Capacity values for auto-partition devices
 
 - `partitions` (quantity): number of partitions this configuration creates
-  (1 for SPX, 2 for DPX, 4 for QPX, 8 for CPX). This is a consumable capacity --
+  (1 for SPX, 2 for DPX, 4 for QPX and one per compute complex (XCC) for CPX).
+  For example, CPX provides 4 partitions on MI350P and 8 on MI350X.
+  The driver reads the XCC count from KFD topology and defaults to 8 for CPX
+  when the kernel omits `num_xcc`. This is a consumable capacity --
   multiple allocations can share the same partition configuration up to this
   count. A default request of 1 is applied when no explicit request is made.
 - `memory` (quantity, bytes), `computeUnits` (quantity) and `simdUnits`
