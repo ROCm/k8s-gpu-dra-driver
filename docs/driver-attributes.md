@@ -252,15 +252,24 @@ This mode requires Kubernetes 1.36+ with DRA beta features enabled.
 ### How it works
 
 1. On startup the driver discovers physical GPUs.
-2. For each GPU that supports compute partitioning, it generates one virtual
-   device per valid compute+memory combination:
-   - `spx-nps1` -- full GPU (1 partition)
-   - `dpx-nps1`, `dpx-nps2` -- dual partition (2 partitions)
-   - `qpx-nps1` -- quad partition (4 partitions)
-   - `cpx-nps1` -- one compute partition per XCC, single memory domain
-   - `cpx-nps4` -- one compute partition per XCC, 4-way memory domain
-3. When a ResourceClaim is allocated and prepared, the driver calls `amd-smi`
-   to set the requested compute and memory partition modes on the physical GPU.
+2. The driver starts with the following compute and memory configurations.
+   - `spx-nps1` uses the full GPU.
+   - `dpx-nps1` and `dpx-nps2` offer up to two partitions.
+   - `qpx-nps1` offers up to four partitions.
+   - `cpx-nps1` and `cpx-nps4` offer one partition per compute complex (XCC).
+
+   The driver checks each GPU's `available_compute_partition` in sysfs.
+   Memory mode applies node-wide, so the driver keeps only modes allowed by
+   every partitionable GPU's `available_memory_partition`. A missing or empty
+   file imposes no restriction for that GPU and mode type. These two lists
+   describe compute and memory support independently. They cannot verify
+   every combination.
+
+   For example, a GPU reporting SPX, DPX and CPX on an NPS1-only node
+   advertises `spx-nps1`, `dpx-nps1` and `cpx-nps1`.
+
+3. When preparing a ResourceClaim, the driver sets the memory mode on all
+   partitionable GPUs and the compute mode on the requested GPU.
 4. Per-GPU shared counters (mutex) prevent conflicting partition modes from
    being allocated on the same GPU simultaneously.
 5. Device taints (`NoExecute`) are applied to devices whose memory mode
@@ -300,13 +309,17 @@ devices to maintain compatibility with existing selectors:
 
 ### Capacity values for auto-partition devices
 
-- `partitions` (quantity): number of partitions this configuration creates
-  (1 for SPX, 2 for DPX, 4 for QPX and one per compute complex (XCC) for CPX).
-  For example, CPX provides 4 partitions on MI350P and 8 on MI350X.
-  The driver reads the XCC count from KFD topology and defaults to 8 for CPX
-  when the kernel omits `num_xcc`. This is a consumable capacity --
-  multiple allocations can share the same partition configuration up to this
-  count. A default request of 1 is applied when no explicit request is made.
+- `partitions` is the number of shares available for a configuration.
+  Each allocation consumes one share by default. The driver sums `num_xcc`
+  across the physical GPU's KFD nodes. CPX uses one share per XCC.
+  SPX, DPX and QPX cannot advertise more shares than the XCC count.
+  A GPU with four XCCs can offer four CPX shares, even when
+  discovery starts in CPX and each of four nodes reports one XCC.
+  A total of one gives each advertised configuration a single share.
+  If every node omits `num_xcc`, the driver uses the legacy counts of
+  1, 2, 4 and 8 for SPX, DPX, QPX and CPX respectively. If only some
+  nodes report the field or a value is invalid or zero, the driver warns,
+  omits CPX and keeps the fixed counts for other supported modes.
 - `memory` (quantity, bytes), `computeUnits` (quantity) and `simdUnits`
   (quantity): see below.
 
@@ -314,8 +327,9 @@ For devices with more than one partition, the published `value` of `memory`,
 `computeUnits` and `simdUnits` is the total across all partitions of that
 configuration (per-partition amount multiplied by the partition count). The
 per-partition amount is published in `requestPolicy.default`, which is also the
-only valid request value; each allocation consumes one partition's worth. For
-SPX (1 partition) there is no `requestPolicy` and `value` is the whole GPU.
+only valid request value. Each allocation consumes one partition's worth.
+For any single-share configuration, the driver omits `requestPolicy` and
+`value` represents the whole GPU.
 
 Per-partition memory is estimated as whole-GPU VRAM divided by the partition
 count. In NPS1 this matches what the kernel reports. In NPS2 and NPS4 the memory
@@ -328,8 +342,8 @@ on the claim. The request is checked against each device's `requestPolicy`: it
 is rounded up to the nearest valid value, and a device whose valid values are
 all smaller is ineligible. A multi-partition device has a single valid value
 (one partition's share), so the request below matches only configurations whose
-per-partition memory is at least 30Gi. SPX devices have no `requestPolicy`, so
-they match when the whole GPU is at least that large.
+per-partition memory is at least 30Gi. Single-share devices match
+when the whole GPU is at least that large.
 
 ```yaml
 apiVersion: resource.k8s.io/v1

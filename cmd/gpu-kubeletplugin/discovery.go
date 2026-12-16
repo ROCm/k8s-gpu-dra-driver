@@ -35,7 +35,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
@@ -178,6 +180,31 @@ func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topol
 	return topo, errors.Join(errs...)
 }
 
+// Sysfs lists available modes as comma-separated names. An absent or empty
+// attribute leaves that dimension of the driver's configuration list unchanged.
+func partitionModes(value any) []string {
+	raw, _ := value.(string)
+	return strings.Fields(strings.ReplaceAll(strings.ToLower(raw), ",", " "))
+}
+
+// ApplyPartition sets the same memory mode on every partitionable GPU.
+// Keep only configurations whose memory mode can be applied node-wide.
+func nodePartitionConfigs(gpus map[string]map[string]interface{}) []consts.PartitionConfig {
+	configs := slices.Clone(consts.ValidPartitionConfigs)
+	for key, gpu := range gpus {
+		if gpu["pciAddr"] != key || gpu["computePartitionType"] == "" {
+			continue
+		}
+		modes := partitionModes(gpu["availableMemoryPartitions"])
+		if len(modes) > 0 {
+			configs = slices.DeleteFunc(configs, func(cfg consts.PartitionConfig) bool {
+				return !slices.Contains(modes, cfg.Memory)
+			})
+		}
+	}
+	return configs
+}
+
 // getAMDGPUs is the source of the discovered GPU map; tests replace it.
 var getAMDGPUs = amdgpu.GetAMDGPUs
 
@@ -207,10 +234,12 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 
 	var gpuPCIAddresses map[int]string
 	var partitionableGPUs []int
+	var configs []consts.PartitionConfig
 	gpuIndex := 0
 
 	if enableSyntheticPartition {
 		gpuPCIAddresses = make(map[int]string)
+		configs = nodePartitionConfigs(allAMDGPUs)
 	}
 
 	for _, pciAddr := range pciAddrs {
@@ -290,14 +319,28 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 
 			partitionableGPUs = append(partitionableGPUs, gpuIndex)
 
-			// Generate virtual partition devices for each valid compute+memory combination
-			for _, cfg := range consts.ValidPartitionConfigs {
-				// CPX creates one partition per XCC. Older kernels may omit
-				// num_xcc, in which case keep the existing default.
-				if cfg.Compute == consts.ComputePartitionCPX {
-					if count, ok := gpuInfoMap["numXCC"].(int); ok && count > 0 {
-						cfg.PartitionCount = count
+			// Compute modes are per GPU. Equal partition counts do not imply
+			// that the hardware supports both modes (for example, CPX and QPX).
+			modes := partitionModes(gpuInfoMap["availableComputePartitions"])
+			xcc, reported := gpuInfoMap["numXCC"].(int)
+			if reported && xcc <= 0 {
+				klog.Warningf("Skipping CPX for GPU %s: incomplete or invalid XCC count", pciAddr)
+			}
+			for _, cfg := range configs {
+				if len(modes) > 0 && !slices.Contains(modes, cfg.Compute) {
+					continue
+				}
+				// CPX uses every XCC. Cap fixed counts only with a trusted
+				// total, including a valid one-XCC GPU.
+				if cfg.Compute == consts.ComputePartitionCPX && reported {
+					if xcc <= 0 {
+						continue
 					}
+					cfg.PartitionCount = xcc
+				} else if xcc > 0 && xcc < cfg.PartitionCount {
+					klog.Warningf("GPU %s has %d XCCs, limiting %s-%s from %d partitions to %d",
+						pciAddr, xcc, cfg.Compute, cfg.Memory, cfg.PartitionCount, xcc)
+					cfg.PartitionCount = xcc
 				}
 				apDevice := &SyntheticPartitionDevice{
 					GPUIndex:         gpuIndex,

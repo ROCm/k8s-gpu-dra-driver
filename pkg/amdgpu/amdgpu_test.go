@@ -292,6 +292,10 @@ func TestGetTopologyInfoReadsXCCCount(t *testing.T) {
 		"2": "location_id 1281\ndomain 0\ndrm_render_minor 129\nnum_xcc 2\n",
 		"3": "location_id 5376\ndomain 0\ndrm_render_minor 136\nnum_xcc 8\n",
 		"4": "location_id 9472\ndomain 0\ndrm_render_minor 144\n",
+		"5": "location_id 58112\ndomain 0\ndrm_render_minor 152\nnum_xcc 1\n",
+		"6": "location_id 58113\ndomain 0\ndrm_render_minor 153\nnum_xcc 1\n",
+		"7": "location_id 58114\ndomain 0\ndrm_render_minor 154\nnum_xcc 1\n",
+		"8": "location_id 58115\ndomain 0\ndrm_render_minor 155\nnum_xcc 1\n",
 	} {
 		dir := filepath.Join(root, "topology", "nodes", node)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -302,9 +306,41 @@ func TestGetTopologyInfoReadsXCCCount(t *testing.T) {
 		}
 	}
 	topology := GetTopologyInfo(root)
-	for render, want := range map[int]int{128: 4, 129: 4, 136: 8, 144: 0} {
+	// Four CPX siblings reporting one XCC each are a valid four-XCC GPU.
+	for render, want := range map[int]int{128: 4, 129: 4, 136: 8, 144: 0, 152: 4, 153: 4, 154: 4, 155: 4} {
+		assert.False(t, topology[render].xccIncomplete)
 		if got := topology[render].GPUXCCCount; got != want {
 			t.Errorf("renderD%d has %d XCCs, want %d", render, got, want)
 		}
+	}
+}
+
+func TestGetTopologyInfoRejectsPartialXCCCounts(t *testing.T) {
+	for _, tc := range []struct{ name, first, second string }{
+		{"missing second", "num_xcc 2", ""},
+		{"missing first", "", "num_xcc 2"},
+		{"zero", "num_xcc 2", "num_xcc 0"},
+		{"invalid", "num_xcc bad", "num_xcc 2"},
+		{"both invalid", "num_xcc bad", "num_xcc 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for i, xcc := range []string{tc.first, tc.second, "num_xcc 8"} {
+				dir := filepath.Join(root, "topology", "nodes", fmt.Sprint(i+1))
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				props := fmt.Sprintf("location_id %d\ndomain 0\ndrm_render_minor %d\n%s\n", []int{1280, 1281, 5376}[i], 128+i, xcc)
+				if err := os.WriteFile(filepath.Join(dir, "properties"), []byte(props), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			topo := GetTopologyInfo(root)
+			assert.True(t, topo[128].xccIncomplete)
+			assert.True(t, topo[129].xccIncomplete)
+			assert.Zero(t, topo[128].GPUXCCCount)
+			assert.Zero(t, topo[129].GPUXCCCount)
+			assert.Equal(t, 8, topo[130].GPUXCCCount)
+		})
 	}
 }
