@@ -873,3 +873,39 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 		})
 	}
 }
+
+func TestUnprepareAfterRestartWithMissingPartitionProfile(t *testing.T) {
+	const pci, name, uid = "0000:05:00.0", "gpu-0-cpx-nps1", "claim-a"
+	require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=true"))
+	t.Cleanup(func() { require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=false")) })
+	stubGPUs(t, map[string]map[string]interface{}{pci: profileGPU(pci)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: {{Compute: "spx", Memory: "nps1", PartitionCount: 1}}})
+
+	config := &Config{flags: &Flags{nodeName: "node", cdiRoot: t.TempDir(), kubeletPluginsDirectoryPath: t.TempDir()}}
+	cm, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	require.NoError(t, err)
+	cp := newCheckpoint()
+	cp.V1.ActiveMemoryMode = "nps1"
+	cp.V1.GPUComputeModes = map[int]string{0: "cpx"}
+	cp.V1.AssignedSlots = map[int]map[string]int{0: {}}
+	for i, share := range testShares(uid, name, name) {
+		cp.V1.PreparedClaims[uid] = append(cp.V1.PreparedClaims[uid], &PreparedDevice{
+			Device: drapbv1.Device{DeviceName: name}, ShareKey: share.ShareKey, PartitionSlot: &i,
+		})
+		cp.V1.AssignedSlots[0][share.ShareKey] = i
+	}
+	require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+
+	state, err := NewDeviceState(config)
+	require.NoError(t, err)
+	require.NotContains(t, state.allocatable, name)
+	require.Equal(t, 2, state.partitionState.totalAllocCount)
+	require.NoError(t, state.Unprepare(uid))
+	require.Zero(t, state.partitionState.totalAllocCount)
+	require.Empty(t, state.partitionState.gpuAllocCounts)
+	saved := readCheckpoint(t, state).V1
+	require.Empty(t, saved.PreparedClaims)
+	require.Empty(t, saved.AssignedSlots)
+	require.Empty(t, saved.GPUComputeModes)
+	require.Empty(t, saved.ActiveMemoryMode)
+}

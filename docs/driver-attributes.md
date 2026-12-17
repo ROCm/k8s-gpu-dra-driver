@@ -262,8 +262,10 @@ This mode requires Kubernetes 1.36+ with DRA beta features enabled.
 3. During claim preparation the driver sets the requested memory mode on the
    node and waits for all partitionable GPUs to report that mode across kubelet
    retries. It then applies the compute mode to the selected GPU. Preparation
-   checks the actual compute mode and assigned device slot before creating
-   the claim's CDI specification.
+   checks the actual compute mode before creating the claim's CDI specification.
+   For partitioned modes, the number of visible devices must match the profile
+   before the driver maps the assigned slot. Kubelet retries preparation if
+   the counts differ.
 4. Per-GPU shared counters (mutex) prevent conflicting partition modes from
    being allocated on the same GPU simultaneously.
 5. Device taints (`NoExecute`) are applied to devices whose memory mode
@@ -278,6 +280,12 @@ Check the ResourceSlices on your cluster for the available devices.
 | MI350P | CPX | NPS1 | 4 |
 | MI350X | CPX | NPS1, NPS2 | 8 |
 | MI300X | QPX | NPS1, NPS4 | 4 |
+| MI300X | CPX | NPS1, NPS4 | 8 |
+
+**Upgrade note for MI300X.** With the profiles observed on MI300X, the driver
+no longer advertises `gpu-N-dpx-nps2` and now advertises `gpu-N-qpx-nps4`
+on nodes that support NPS4. Review claims and templates that select DPX/NPS2
+before upgrading. QPX/NPS4 changes both the partition count and memory layout.
 
 The complete profile list can include modes that require a driver reload.
 For example, a GPU in NPS2 can advertise `spx-nps1` even if the current
@@ -288,7 +296,8 @@ the PCI addresses and actual modes of the GPUs that have yet to switch.
 Discovery skips profiles with unusable counts or memory masks. An unexpected
 AMD SMI query error, conflicting counts for the same pair, or a partitionable
 GPU without usable profiles prevents startup. Check the plugin logs for the
-affected GPU and verify AMD SMI access on the node.
+affected GPU and verify AMD SMI access on the node. Use the ROCm and amdgpu
+versions supported by your DRA driver release.
 
 ### Auto-partition device naming
 

@@ -58,6 +58,11 @@ the hardware yourself (and you must **not** run DCM on the same nodes; see the
 
 ## Example: `amd.com/cpx_nps4` → DRA ResourceClaim
 
+This example uses a CPX/NPS4 profile observed on MI300X. Check the target
+node's ResourceSlices with `kubectl get resourceslices -o yaml`. The MI350X
+and MI350P profiles support CPX with NPS1. If your workload can use NPS1,
+set the claim's `memoryPartition` selector to `"nps1"`.
+
 ### Before (device plugin)
 
 ```yaml

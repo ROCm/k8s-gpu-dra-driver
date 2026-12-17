@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -60,31 +61,70 @@ func TestMemoryReloadReadback(t *testing.T) {
 	require.Nil(t, ps.memoryReload)
 }
 
-func TestDiscoverPartitionRequiresRequestedModeAndSlot(t *testing.T) {
+func TestDiscoverPartitionRequiresParentAndRequestedMode(t *testing.T) {
 	const bdf = "0000:e5:00.0"
 	gpu := map[string]interface{}{"pciAddr": bdf, "computePartitionType": "qpx", "card": 1, "renderD": 128}
-	stubGPUs(t, map[string]map[string]interface{}{bdf: gpu})
+	gpus := map[string]map[string]interface{}{bdf: gpu}
+	stubGPUs(t, gpus)
 	ps := newTestPartitionState(map[int]string{0: bdf}, []int{0}, nil)
 	state := DeviceState{partitionState: ps}
-	ps.assignedSlots[0] = map[string]int{"share": 0}
-	const name = "gpu-0-cpx-nps1"
-	_, _, err := state.discoverPartitionDeviceNodes(name, "share")
+	cpx := &SyntheticPartitionDevice{PCIAddress: bdf, ComputePartition: "cpx", PartitionCount: 8}
+	spx := &SyntheticPartitionDevice{PCIAddress: bdf, ComputePartition: "spx", PartitionCount: 1}
+	_, _, err := state.discoverPartitionDeviceNodes(cpx, "share")
 	for _, detail := range []string{bdf, "cpx", "qpx"} {
 		require.ErrorContains(t, err, detail)
 	}
 	gpu["computePartitionType"] = ""
-	_, _, err = state.discoverPartitionDeviceNodes("gpu-0-spx-nps1", "share")
+	_, _, err = state.discoverPartitionDeviceNodes(spx, "share")
 	require.ErrorContains(t, err, "unreadable")
 	gpu["computePartitionType"] = "spx"
-	_, _, err = state.discoverPartitionDeviceNodes("gpu-0-spx-nps1", "share")
+	_, _, err = state.discoverPartitionDeviceNodes(spx, "share")
 	require.NoError(t, err)
-	gpu["computePartitionType"] = "cpx"
-	card, render, err := state.discoverPartitionDeviceNodes(name, "share")
+	delete(gpus, bdf)
+	_, _, err = state.discoverPartitionDeviceNodes(cpx, "share")
+	require.ErrorContains(t, err, "parent GPU")
+	require.ErrorContains(t, err, bdf)
+}
+
+func TestDiscoverPartitionRequiresCompleteProfile(t *testing.T) {
+	const bdf = "0000:e5:00.0"
+	cpx := &SyntheticPartitionDevice{PCIAddress: bdf, ComputePartition: "cpx", PartitionCount: 8}
+	gpus := map[string]map[string]interface{}{}
+	stubGPUs(t, gpus)
+	ps := newTestPartitionState(map[int]string{0: bdf}, []int{0}, nil)
+	state := DeviceState{partitionState: ps}
+	ps.assignedSlots[0] = map[string]int{"share": 1}
+	add := func(key string, card int) {
+		gpus[key] = map[string]interface{}{"pciAddr": bdf, "computePartitionType": "cpx", "card": card, "renderD": 128 + card}
+	}
+	add(bdf, 0)
+	for i := 2; i < 8; i++ {
+		add(fmt.Sprintf("xcp-%d", i), i)
+	}
+	// Slot one is in bounds, but without card one it would select card two.
+	_, _, err := state.discoverPartitionDeviceNodes(cpx, "share")
+	for _, detail := range []string{bdf, "cpx", "expected 8", "found 7"} {
+		require.ErrorContains(t, err, detail)
+	}
+	add("xcp-1", 1)
+	card, render, err := state.discoverPartitionDeviceNodes(cpx, "share")
 	require.NoError(t, err)
 	require.Equal(t, 1, card)
-	require.Equal(t, 128, render)
-	ps.assignedSlots[0]["share"] = 7
-	_, _, err = state.discoverPartitionDeviceNodes(name, "share")
-	require.ErrorContains(t, err, "slot 7")
+	require.Equal(t, 129, render)
+
+	// A four-way CPX profile must also reject excess nodes.
+	cpx.PartitionCount = 4
+	_, _, err = state.discoverPartitionDeviceNodes(cpx, "share")
+	require.ErrorContains(t, err, "expected 4")
+	require.ErrorContains(t, err, "found 8")
+	for i := 4; i < 8; i++ {
+		delete(gpus, fmt.Sprintf("xcp-%d", i))
+	}
+	_, _, err = state.discoverPartitionDeviceNodes(cpx, "share")
+	require.NoError(t, err)
+
+	ps.assignedSlots[0]["share"] = 4
+	_, _, err = state.discoverPartitionDeviceNodes(cpx, "share")
+	require.ErrorContains(t, err, "slot 4")
 	require.ErrorContains(t, err, bdf)
 }

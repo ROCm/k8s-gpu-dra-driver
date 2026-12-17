@@ -28,6 +28,8 @@ import (
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 )
 
+type acceleratorProfileConfig = C.amdsmi_accelerator_partition_profile_config_t
+
 // partitionProfile contains only the fields needed from an accelerator profile.
 type partitionProfile struct {
 	kind       uint32
@@ -50,7 +52,7 @@ func InitPartitionConfigs(addresses map[int]string) (map[int][]consts.PartitionC
 		if err != nil {
 			return nil, err
 		}
-		var cfg C.amdsmi_accelerator_partition_profile_config_t
+		var cfg acceleratorProfileConfig
 		status := C.amdsmi_get_gpu_accelerator_partition_profile_config(handle, &cfg)
 		if status == C.AMDSMI_STATUS_NOT_SUPPORTED {
 			configs[idx] = nil
@@ -59,25 +61,29 @@ func InitPartitionConfigs(addresses map[int]string) (map[int][]consts.PartitionC
 		if status != C.AMDSMI_STATUS_SUCCESS {
 			return nil, fmt.Errorf("AMD SMI partition profiles for GPU %d (%s): status %d", idx, addr, status)
 		}
-		if int(cfg.num_profiles) > len(cfg.profiles) {
-			return nil, fmt.Errorf("GPU %d (%s) returned too many profiles: %d", idx, addr, cfg.num_profiles)
-		}
-		profiles := make([]partitionProfile, 0, cfg.num_profiles)
-		for i := 0; i < int(cfg.num_profiles); i++ {
-			p := &cfg.profiles[i]
-			// cgo exposes the amdsmi_nps_caps_t union as four bytes.
-			profiles = append(profiles, partitionProfile{
-				kind:       uint32(p.profile_type),
-				count:      uint32(p.num_partitions),
-				memoryMask: binary.LittleEndian.Uint32(p.memory_caps[:]),
-			})
-		}
-		configs[idx], err = expandPartitionProfiles(profiles)
+		configs[idx], err = decodePartitionConfig(&cfg)
 		if err != nil {
 			return nil, fmt.Errorf("AMD SMI partition profiles for GPU %d (%s): %w", idx, addr, err)
 		}
 	}
 	return configs, nil
+}
+
+func decodePartitionConfig(cfg *acceleratorProfileConfig) ([]consts.PartitionConfig, error) {
+	if int(cfg.num_profiles) > len(cfg.profiles) {
+		return nil, fmt.Errorf("too many profiles: %d", cfg.num_profiles)
+	}
+	profiles := make([]partitionProfile, 0, cfg.num_profiles)
+	for i := 0; i < int(cfg.num_profiles); i++ {
+		p := &cfg.profiles[i]
+		// cgo exposes the amdsmi_nps_caps_t union as four bytes.
+		profiles = append(profiles, partitionProfile{
+			kind:       uint32(p.profile_type),
+			count:      uint32(p.num_partitions),
+			memoryMask: binary.LittleEndian.Uint32(p.memory_caps[:]),
+		})
+	}
+	return expandPartitionProfiles(profiles)
 }
 
 // Each profile owns its memory mask. Combining independent lists would

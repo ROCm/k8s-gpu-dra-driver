@@ -72,3 +72,31 @@ func TestProfileModesAreSettable(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+func TestDecodePartitionConfig(t *testing.T) {
+	// Populate the union bytes as returned by AMD SMI. Each row selects one
+	// distinct NPS bit so swapping any two bit positions changes the result.
+	var cfg acceleratorProfileConfig
+	cfg.num_profiles = 4
+	cfg.profiles[0].profile_type = 1
+	cfg.profiles[1].profile_type = 2
+	cfg.profiles[2].profile_type = 4
+	cfg.profiles[3].profile_type = 5
+	for i := 0; i < 4; i++ {
+		p := &cfg.profiles[i]
+		p.num_partitions = 1 << i
+		p.memory_caps[0] = 1 << (3 - i)
+	}
+	got, err := decodePartitionConfig(&cfg)
+	require.NoError(t, err)
+	require.Equal(t, []consts.PartitionConfig{
+		{Compute: "spx", Memory: "nps8", PartitionCount: 1},
+		{Compute: "dpx", Memory: "nps4", PartitionCount: 2},
+		{Compute: "qpx", Memory: "nps2", PartitionCount: 4},
+		{Compute: "cpx", Memory: "nps1", PartitionCount: 8},
+	}, got)
+
+	cfg.num_profiles = 33 // AMD SMI 27.2 has room for 32 profiles.
+	_, err = decodePartitionConfig(&cfg)
+	require.ErrorContains(t, err, "too many profiles")
+}

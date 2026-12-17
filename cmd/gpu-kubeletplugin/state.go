@@ -549,8 +549,8 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 		// shares of one device into a single release and strand their slots.
 		var partitionShares []PartitionShare
 		for i, device := range preparedClaims[claimUID] {
-			allocDevice, exists := s.allocatable[device.DeviceName]
-			if !exists || allocDevice.SyntheticPartition == nil {
+			// Match checkpoint recovery even if discovery no longer advertises this profile.
+			if _, _, _, err := parseSyntheticPartitionDeviceName(device.DeviceName); err != nil {
 				continue
 			}
 			shareKey := device.ShareKey
@@ -892,7 +892,7 @@ func (s *DeviceState) applyConfig(claimUID string, config *configapi.GpuConfig, 
 		if device.SyntheticPartition != nil {
 			// Synthetic-partition device: discover card/renderD by re-reading sysfs
 			// after GPU has been partitioned by ApplyPartition
-			card, renderD, err = s.discoverPartitionDeviceNodes(result.Device, key)
+			card, renderD, err = s.discoverPartitionDeviceNodes(device.SyntheticPartition, key)
 			if err != nil {
 				return nil, fmt.Errorf("error discovering device nodes for synthetic-partition device %s: %w", result.Device, err)
 			}
@@ -977,30 +977,19 @@ func (s *DeviceState) buildDeviceCDIEdits(card, renderD int) (*cdispec.Container
 // For SPX (full GPU), it uses the parent GPU's card/renderD.
 // For partitioned modes, it reads XCP platform devices from sysfs and selects the
 // one matching the partition slot reserved for shareKey.
-func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) (card, renderD int, err error) {
-	gpuIndex, computeMode, _, err := parseSyntheticPartitionDeviceName(deviceName)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	// Re-enumerate GPUs to find current device nodes after partitioning
-	allGPUs := getAMDGPUs()
-
-	// Look up the PCI address for this GPU index
-	var gpuPCIAddr string
-	if s.partitionState != nil {
-		var ok bool
-		gpuPCIAddr, ok = s.partitionState.gpuPCIAddresses[gpuIndex]
-		if !ok {
-			return 0, 0, fmt.Errorf("PCI address for GPU index %d not found for partition device discovery", gpuIndex)
-		}
-	} else {
+func (s *DeviceState) discoverPartitionDeviceNodes(device *SyntheticPartitionDevice, shareKey string) (card, renderD int, err error) {
+	if s.partitionState == nil {
 		return 0, 0, fmt.Errorf("partition state not available for partition device discovery")
 	}
+	gpuIndex, gpuPCIAddr, computeMode := device.GPUIndex, device.PCIAddress, device.ComputePartition
 
 	// GetAMDGPUs re-reads current_compute_partition after ApplyPartition.
 	// A successful write alone does not prove that the requested mode took effect.
-	parent := allGPUs[gpuPCIAddr]
+	allGPUs := getAMDGPUs()
+	parent, ok := allGPUs[gpuPCIAddr]
+	if !ok {
+		return 0, 0, fmt.Errorf("parent GPU %d (%s) missing during readback of compute mode %q", gpuIndex, gpuPCIAddr, computeMode)
+	}
 	actual, _ := parent["computePartitionType"].(string)
 	if actual == "" {
 		return 0, 0, fmt.Errorf("GPU %d (%s) requested compute mode %q, current_compute_partition unreadable", gpuIndex, gpuPCIAddr, computeMode)
@@ -1030,9 +1019,10 @@ func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) 
 		}
 	}
 
-	if len(partitions) == 0 {
-		return 0, 0, fmt.Errorf("no partition devices found for GPU %d (PCI: %s) after partitioning",
-			gpuIndex, gpuPCIAddr)
+	// A missing card shifts subsequent slots even when the requested slot is in bounds.
+	if len(partitions) != device.PartitionCount {
+		return 0, 0, fmt.Errorf("GPU %d (%s) in %s mode expected %d partitions, found %d",
+			gpuIndex, gpuPCIAddr, computeMode, device.PartitionCount, len(partitions))
 	}
 
 	// Sort partitions by card index for deterministic assignment
@@ -1057,7 +1047,7 @@ func (s *DeviceState) discoverPartitionDeviceNodes(deviceName, shareKey string) 
 	card = partitions[slot].card
 	renderD = partitions[slot].renderD
 	klog.Infof("Auto-partition device %s (share %s) mapped to partition slot %d: card=%d renderD=%d",
-		deviceName, shareKey, slot, card, renderD)
+		device.CanonicalName(), shareKey, slot, card, renderD)
 
 	return card, renderD, nil
 }
