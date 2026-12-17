@@ -1106,6 +1106,40 @@ func TestPrepare_PartitionFromEarlierBootFailsWhenProfileChanged(t *testing.T) {
 	assert.Empty(t, claimSpecFiles(t, cdiRoot))
 }
 
+// Every partition after the first is keyed by its amdgpu_xcp node, so its
+// identity must come from the parent GPU's PCI address, not the key.
+func TestPrepare_XCPPartitionFromEarlierBootFailsWhenDeviceMoved(t *testing.T) {
+	const bdf = "0000:e3:00.0"
+	partition := func(card, render int) map[string]interface{} {
+		return map[string]interface{}{
+			"pciAddr": bdf, "card": card, "renderD": render,
+			"computePartitionType": "cpx", "memoryPartitionType": "nps1",
+			"kfdID": "123", "deviceID": "0x75a0", "driverVersion": "7.2.3",
+			"productName": "MI350P", "numaNode": 1, "vramBytes": uint64(1 << 30),
+		}
+	}
+	entries := map[string]map[string]interface{}{
+		bdf:            partition(1, 128),
+		"amdgpu_xcp_0": partition(2, 129),
+		"amdgpu_xcp_1": partition(3, 130),
+	}
+	state, cdiRoot := newCheckpointedState(t)
+	state.allocatable, _, _ = enumerateAMDGPUs(entries, false, deviceattribute.WithFSFromRoot(t.TempDir()))
+	require.Len(t, state.allocatable, 3)
+	for _, name := range []string{"gpu-1-128", "gpu-2-129", "gpu-3-130"} {
+		require.Equal(t, consts.AmdPartitionDeviceType, state.allocatable[name].Type(), name)
+		assert.Equal(t, bdf+" cpx_nps1", state.allocatable[name].Identity(), name)
+	}
+
+	device := preparedGPU("gpu-2-129", earlierBoot, 2, 129)
+	device.Identity = "0000:e4:00.0 cpx_nps1"
+	_, err := state.Prepare(checkpointClaim(t, state, "claim-uid", device))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "0000:e4:00.0 cpx_nps1")
+	assert.Contains(t, err.Error(), bdf+" cpx_nps1")
+	assert.Empty(t, claimSpecFiles(t, cdiRoot))
+}
+
 // A claim checkpointed by a driver that predates boot IDs records neither a
 // boot ID nor a PCI address. Startup records both while the claim's spec shows
 // it is from this boot, so after the next reboot a device name that now refers
