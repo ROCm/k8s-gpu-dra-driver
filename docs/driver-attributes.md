@@ -355,8 +355,8 @@ on the claim. The request is checked against each device's `requestPolicy`: it
 is rounded up to the nearest valid value, and a device whose valid values are
 all smaller is ineligible. A multi-partition device has a single valid value
 (one partition's share), so the request below matches only configurations whose
-per-partition memory is at least 30Gi. SPX devices have no `requestPolicy`, so
-they match when the whole GPU is at least that large.
+per-partition memory is at least 30Gi. Single-share devices match
+when the whole GPU is at least that large.
 
 ```yaml
 apiVersion: resource.k8s.io/v1

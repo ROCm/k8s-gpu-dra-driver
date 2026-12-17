@@ -135,7 +135,6 @@ type topologyAttrs struct {
 	pcieRoot deviceattribute.DeviceAttribute
 	pciBusID deviceattribute.DeviceAttribute
 	numaNode deviceattribute.DeviceAttribute
-	pciAddr  string
 }
 
 func numaAttributeForm(listEnabled bool) deviceattribute.AttributeForm {
@@ -150,7 +149,7 @@ func configuredNUMAAttributeForm() deviceattribute.AttributeForm {
 }
 
 func getPcieInfo(pciAddr string, mods ...deviceattribute.MachineModifier) (topologyAttrs, error) {
-	topo := topologyAttrs{pciAddr: pciAddr}
+	var topo topologyAttrs
 	var errs []error
 
 	pcieRootAttr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pciAddr, mods...)
@@ -205,42 +204,38 @@ func commonMemoryModes(configs map[int][]consts.PartitionConfig) sets.Set[string
 	return common
 }
 
-// enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
-//
-// When enableSyntheticPartition is false, it discovers physical GPUs and
-// partitions as-is (normal mode). The extra return values (gpuPCIAddresses,
-// partitionableGPUs) are nil/empty.
-//
-// When enableSyntheticPartition is true, it generates virtual synthetic-partition
-// devices for each valid compute+memory partition combination on partitionable
-// GPUs, while non-partitionable GPUs are advertised as normal full GPUs. It
-// also returns a map from GPU index to PCI address (for amd-smi targeting) and
-// the list of GPU indices that support partitioning (for building shared
-// counter sets).
-func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevices, map[int]string, []int, error) {
+// enumerateAMDGPUs builds devices from the DRM and KFD entries returned by GetAMDGPUs.
+func enumerateAMDGPUs(
+	allAMDGPUs map[string]map[string]interface{},
+	enableSyntheticPartition bool,
+	mods ...deviceattribute.MachineModifier,
+) (AllocatableDevices, map[int]string, []int, error) {
 	alldevices := make(AllocatableDevices)
-	allAMDGPUs := getAMDGPUs()
 
-	// Sort PCI addresses for deterministic GPU index assignment
-	// (needed for synthetic-partition mode, but harmless in normal mode)
-	pciAddrs := make([]string, 0, len(allAMDGPUs))
+	// Filter before assigning indices so skipped entries leave no gaps.
+	keys := make([]string, 0, len(allAMDGPUs))
 	for key, gpu := range allAMDGPUs {
-		// Keep XCP children in allAMDGPUs for wholeGPUBaseline, but bind
-		// and query only the physical PCI devices when auto-partitioning.
-		if enableSyntheticPartition && gpu["pciAddr"] != key {
+		pciAddr, ok := gpu["pciAddr"].(string)
+		if !ok || pciAddr == "" {
+			klog.Warningf("Skipping GPU entry %q with missing or invalid pciAddr", key)
 			continue
 		}
-		pciAddrs = append(pciAddrs, key)
+		// Keep XCP children in allAMDGPUs for wholeGPUBaseline, but bind
+		// and query only the physical PCI devices when auto-partitioning.
+		if enableSyntheticPartition && pciAddr != key {
+			continue
+		}
+		keys = append(keys, key)
 	}
-	sort.Strings(pciAddrs)
+	sort.Strings(keys)
 
 	var gpuPCIAddresses map[int]string
 	var partitionableGPUs []int
 	var configs map[int][]consts.PartitionConfig
 	var memoryModes sets.Set[string]
 	if enableSyntheticPartition {
-		gpuPCIAddresses = make(map[int]string, len(pciAddrs))
-		for idx, addr := range pciAddrs {
+		gpuPCIAddresses = make(map[int]string, len(keys))
+		for idx, addr := range keys {
 			gpuPCIAddresses[idx] = addr
 		}
 		var err error
@@ -254,17 +249,17 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 		}
 	}
 
-	for gpuIndex, pciAddr := range pciAddrs {
-		gpuInfoMap := allAMDGPUs[pciAddr]
-
-		topo, err := getPcieInfo(pciAddr)
+	for gpuIndex, key := range keys {
+		gpuInfoMap := allAMDGPUs[key]
+		// XCP platform entries use the parent GPU's PCI address for topology.
+		pciAddr := gpuInfoMap["pciAddr"].(string)
+		topo, err := getPcieInfo(pciAddr, mods...)
 		if err != nil {
 			klog.Warning(err.Error())
 		}
 		pcieRootAttr := topo.pcieRoot
 		pciBusIDAttr := topo.pciBusID
 		numaNodeAttr := topo.numaNode
-		pciAddrFromMap := topo.pciAddr
 
 		// Check compute partition type to determine device type
 		computePartitionType := gpuInfoMap["computePartitionType"].(string)
@@ -385,7 +380,7 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 
 				// Create parent GPU info
 				parentGpuInfo := &AmdGpuInfo{
-					PCIAddress:    pciAddrFromMap,
+					PCIAddress:    pciAddr,
 					KFDID:         gpuInfoMap["kfdID"].(string),
 					DeviceID:      gpuInfoMap["deviceID"].(string),
 					GfxTarget:     gfxTarget,
@@ -420,6 +415,27 @@ func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevi
 				klog.Warningf("Unknown compute partition type '%s' for device %s, skipping", computePartitionType, pciAddr)
 			}
 		}
+	}
+
+	return alldevices, gpuPCIAddresses, partitionableGPUs, nil
+}
+
+// enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
+//
+// When enableSyntheticPartition is false, it discovers physical GPUs and
+// partitions as-is (normal mode). The extra return values (gpuPCIAddresses,
+// partitionableGPUs) are nil/empty.
+//
+// When enableSyntheticPartition is true, it generates virtual synthetic-partition
+// devices for each valid compute+memory partition combination on partitionable
+// GPUs, while non-partitionable GPUs are advertised as normal full GPUs. It
+// also returns a map from GPU index to PCI address (for amd-smi targeting) and
+// the list of GPU indices that support partitioning (for building shared
+// counter sets).
+func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevices, map[int]string, []int, error) {
+	alldevices, gpuPCIAddresses, partitionableGPUs, err := enumerateAMDGPUs(getAMDGPUs(), enableSyntheticPartition)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	// Discover VFIO passthrough devices:
