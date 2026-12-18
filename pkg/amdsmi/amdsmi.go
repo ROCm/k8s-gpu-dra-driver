@@ -81,6 +81,29 @@ func Init(gpuPCIAddresses map[int]string) error {
 		return nil
 	}
 
+	return initLocked(gpuPCIAddresses)
+}
+
+// Reinit shuts the AMD SMI library down (if initialised) and initialises it
+// again, rebinding each GPU index to a fresh processor handle.
+//
+// A driver reload invalidates the library state and handles obtained before it,
+// so callers use this once a reload has finished. If the new init fails the
+// package is left uninitialised (the Set* functions then return an error, which
+// callers answer with their sysfs fallback) and the error is returned.
+func Reinit(gpuPCIAddresses map[int]string) error {
+	initMu.Lock()
+	defer initMu.Unlock()
+
+	if initDone {
+		shutdownLocked()
+	}
+	return initLocked(gpuPCIAddresses)
+}
+
+// initLocked initialises the library and binds handles. On failure it leaves the
+// package uninitialised. Callers must hold initMu and have checked initDone.
+func initLocked(gpuPCIAddresses map[int]string) error {
 	ret := C.amdsmi_init(C.AMDSMI_INIT_AMD_GPUS)
 	if ret != C.AMDSMI_STATUS_SUCCESS {
 		return fmt.Errorf("amdsmi_init failed with status %d", int(ret))
@@ -181,6 +204,12 @@ func Shutdown() {
 		return
 	}
 
+	shutdownLocked()
+}
+
+// shutdownLocked shuts the library down and drops the cached handles. Callers
+// must hold initMu and have checked initDone.
+func shutdownLocked() {
 	C.amdsmi_shut_down()
 	gpuHandles = nil
 	initDone = false

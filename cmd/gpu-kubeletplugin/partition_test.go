@@ -33,10 +33,15 @@ limitations under the License.
 package main
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/kmm"
 	resourceapi "k8s.io/api/resource/v1"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 )
@@ -1096,5 +1101,214 @@ func TestPartitionState_ReserveClaim_RejectsShareBeyondPartitionCount(t *testing
 	}
 	if _, err := ps.ReserveClaim("claim-b", extra); err != nil {
 		t.Errorf("ReserveClaim(b) after capacity freed: %v", err)
+	}
+}
+
+// ---- Tests for AMD SMI re-initialisation after a memory-mode reload ----
+
+// stubReinitAMDSMI replaces reinitAMDSMI for the test and returns a pointer to
+// the call count. results are returned in order; calls beyond them succeed.
+func stubReinitAMDSMI(t *testing.T, results ...error) *int {
+	t.Helper()
+	orig := reinitAMDSMI
+	t.Cleanup(func() { reinitAMDSMI = orig })
+	calls := 0
+	reinitAMDSMI = func(map[int]string) error {
+		calls++
+		if calls <= len(results) {
+			return results[calls-1]
+		}
+		return nil
+	}
+	return &calls
+}
+
+// newReinitTestState builds a one-GPU PartitionState whose sysfs files live in a
+// temp dir. The "PCI address" is a relative path that filepath.Join resolves from
+// /sys/bus/pci/devices to that dir, so the production read/write paths need no
+// seam. The GPU reads back memory mode NPS4 when memoryConverged, else NPS1, and
+// is already in compute mode CPX, so ApplyPartition never reaches an amdsmi.Set*
+// call. It returns the state and the device name to apply.
+func newReinitTestState(t *testing.T, memoryConverged bool) (*PartitionState, string) {
+	t.Helper()
+	dir := t.TempDir()
+	memory := "NPS1"
+	if memoryConverged {
+		memory = "NPS4"
+	}
+	for name, content := range map[string]string{"current_memory_partition": memory, "current_compute_partition": "CPX"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rel, err := filepath.Rel("/sys/bus/pci/devices", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newTestPartitionState(map[int]string{0: rel}, []int{0}, AllocatableDevices{}), "gpu-0-cpx-nps4"
+}
+
+// markReloadTriggered simulates triggerMemoryReload having run (which needs the
+// real KMM/modprobe machinery) by setting the same state it sets.
+func markReloadTriggered(ps *PartitionState, triggeredAt time.Time) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.memoryReload = &MemoryReloadMarker{Mode: "nps4", TriggeredAtUnix: triggeredAt.Unix()}
+	ps.amdsmiReinitPending = true
+}
+
+func TestApplyPartition_ReinitsAMDSMIOnceAfterReloadConverges(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, true)
+	markReloadTriggered(ps, time.Now())
+
+	for i := 0; i < 2; i++ {
+		if err := ps.ApplyPartition(device); err != nil {
+			t.Fatalf("ApplyPartition call %d failed: %v", i, err)
+		}
+	}
+	if *calls != 1 {
+		t.Errorf("reinit called %d times, want exactly 1", *calls)
+	}
+}
+
+func TestApplyPartition_ReinitsAMDSMIWhenReloadDeadlineExpires(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, false)
+	markReloadTriggered(ps, time.Now().Add(-2*kmmReloadDeadline))
+
+	if err := ps.ApplyPartition(device); err == nil {
+		t.Fatal("expected a deadline error, got nil")
+	}
+	if *calls != 1 {
+		t.Errorf("reinit called %d times, want 1", *calls)
+	}
+	if ps.GetMemoryReloadMarker() != nil {
+		t.Error("marker should be cleared once the deadline expired")
+	}
+}
+
+func TestApplyPartition_NoReinitWhileReloadInFlight(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, false)
+	markReloadTriggered(ps, time.Now())
+
+	if err := ps.ApplyPartition(device); !IsReloadInProgress(err) {
+		t.Fatalf("expected reload-in-progress, got %v", err)
+	}
+	if *calls != 0 {
+		t.Errorf("reinit called %d times while the reload was in flight, want 0", *calls)
+	}
+}
+
+func TestApplyPartition_FailedReinitIsRetriedAndDoesNotFailApply(t *testing.T) {
+	calls := stubReinitAMDSMI(t, errors.New("amdsmi_init failed"))
+	ps, device := newReinitTestState(t, true)
+	markReloadTriggered(ps, time.Now())
+
+	// Convergence call: reinit fails, but the claim must still go through.
+	if err := ps.ApplyPartition(device); err != nil {
+		t.Fatalf("a failed reinit must not fail ApplyPartition: %v", err)
+	}
+	if *calls != 1 || !ps.amdsmiReinitPending {
+		t.Fatalf("after failure: calls=%d pending=%v, want 1/true", *calls, ps.amdsmiReinitPending)
+	}
+
+	// Next call retries (no reload in flight) and succeeds.
+	if err := ps.ApplyPartition(device); err != nil {
+		t.Fatalf("retry ApplyPartition failed: %v", err)
+	}
+	if *calls != 2 || ps.amdsmiReinitPending {
+		t.Fatalf("after retry: calls=%d pending=%v, want 2/false", *calls, ps.amdsmiReinitPending)
+	}
+
+	// Once re-initialised, no further attempts.
+	if err := ps.ApplyPartition(device); err != nil {
+		t.Fatalf("third ApplyPartition failed: %v", err)
+	}
+	if *calls != 2 {
+		t.Errorf("reinit called %d times, want 2", *calls)
+	}
+}
+
+func TestApplyPartition_NoReinitWhenNoReloadHappened(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, true)
+
+	if err := ps.ApplyPartition(device); err != nil {
+		t.Fatalf("ApplyPartition failed: %v", err)
+	}
+	if *calls != 0 {
+		t.Errorf("reinit called %d times with no reload, want 0", *calls)
+	}
+}
+
+// A reload attempt that fails may still have unloaded the driver, so it leaves
+// re-initialisation pending and the next ApplyPartition (no marker in flight)
+// attempts it. The failing attempt is a KMM Recoverer with an empty node name;
+// kmm.ReloadInboxDriver runs real modprobe and is not stubbable, so the inbox
+// path is not covered here.
+func TestTriggerMemoryReload_FailedAttemptLeavesReinitPending(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, true)
+	ps.kmmEnabled = true
+	ps.recoverer = kmm.NewRecoverer(nil, "")
+
+	if err := ps.triggerMemoryReload("nps4"); err == nil || IsReloadInProgress(err) {
+		t.Fatalf("expected a trigger failure, got %v", err)
+	}
+	if !ps.amdsmiReinitPending {
+		t.Fatal("reinit must be pending after a failed reload attempt")
+	}
+	if ps.GetMemoryReloadMarker() != nil {
+		t.Fatal("no marker should be set when the reload failed")
+	}
+
+	if err := ps.ApplyPartition(device); err != nil {
+		t.Fatalf("ApplyPartition failed: %v", err)
+	}
+	if *calls != 1 || ps.amdsmiReinitPending {
+		t.Errorf("after next apply: calls=%d pending=%v, want 1/false", *calls, ps.amdsmiReinitPending)
+	}
+}
+
+// With no recoverer no reload is attempted at all, so AMD SMI is not stale.
+func TestTriggerMemoryReload_NoRecovererDoesNotSetReinitPending(t *testing.T) {
+	ps := NewPartitionState(map[int]string{0: "x"}, []int{0}, AllocatableDevices{}, true, nil)
+	if err := ps.triggerMemoryReload("nps4"); err == nil {
+		t.Fatal("expected an error with KMM enabled and no recoverer")
+	}
+	if ps.amdsmiReinitPending {
+		t.Error("reinit pending must stay false when no reload was attempted")
+	}
+}
+
+// A restart mid-reload runs amdsmi.Init at startup, possibly before the reload
+// finished, so the restored marker must lead to a re-initialisation.
+func TestRecoverFromCheckpoint_MarkerTriggersReinitOnConvergence(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, true)
+	ps.RecoverFromCheckpoint("nps4", nil, &MemoryReloadMarker{Mode: "nps4", TriggeredAtUnix: time.Now().Unix()}, nil, nil)
+
+	for i := 0; i < 2; i++ {
+		if err := ps.ApplyPartition(device); err != nil {
+			t.Fatalf("ApplyPartition call %d failed: %v", i, err)
+		}
+	}
+	if *calls != 1 {
+		t.Errorf("reinit called %d times, want exactly 1", *calls)
+	}
+}
+
+func TestRecoverFromCheckpoint_NoMarkerNoReinit(t *testing.T) {
+	calls := stubReinitAMDSMI(t)
+	ps, device := newReinitTestState(t, true)
+	ps.RecoverFromCheckpoint("nps4", nil, nil, nil, nil)
+
+	if err := ps.ApplyPartition(device); err != nil {
+		t.Fatalf("ApplyPartition failed: %v", err)
+	}
+	if *calls != 0 {
+		t.Errorf("reinit called %d times without a marker, want 0", *calls)
 	}
 }
