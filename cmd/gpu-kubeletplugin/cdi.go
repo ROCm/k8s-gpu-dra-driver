@@ -33,7 +33,11 @@ limitations under the License.
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	klog "k8s.io/klog/v2"
@@ -53,6 +57,7 @@ const (
 
 type CDIHandler struct {
 	cache    *cdiapi.Cache
+	specDir  string
 	nodeName string
 }
 
@@ -65,6 +70,7 @@ func NewCDIHandler(config *Config) (*CDIHandler, error) {
 	}
 	handler := &CDIHandler{
 		cache:    cache,
+		specDir:  config.flags.cdiRoot,
 		nodeName: config.flags.nodeName,
 	}
 
@@ -146,6 +152,17 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, devices PreparedDevi
 	spec.Version = minVersion
 
 	return cdi.cache.WriteSpec(spec, specName)
+}
+
+// ClaimSpecFileExists reports whether the spec file CreateClaimSpecFile writes
+// for the claim is on disk.
+func (cdi *CDIHandler) ClaimSpecFileExists(claimUID string) (bool, error) {
+	specName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClass, claimUID)
+	_, err := os.Stat(filepath.Join(cdi.specDir, specName+".yaml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (cdi *CDIHandler) DeleteClaimSpecFile(claimUID string) error {
