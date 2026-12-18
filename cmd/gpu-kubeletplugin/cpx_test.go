@@ -6,33 +6,23 @@ package main
 import (
 	"testing"
 
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCPXCapacityPerGPU(t *testing.T) {
-	const small = "0000:05:00.0"
-	const large = "0000:e3:00.0"
-	const legacy = "0000:f3:00.0"
-	gpu := func(addr string, xcc int) map[string]interface{} {
-		return map[string]interface{}{
-			"pciAddr": addr, "computePartitionType": "spx", "memoryPartitionType": "nps1",
-			"numXCC": xcc, "vramBytes": uint64(36860*xcc) << 20, "cuCount": 32 * xcc, "simdCount": 128 * xcc,
-			"numaNode": 0, "deviceID": "", "productName": "", "driverVersion": "7.2.3",
-		}
-	}
-	original := getAMDGPUs
-	t.Cleanup(func() { getAMDGPUs = original })
-	getAMDGPUs = func() map[string]map[string]interface{} {
-		older := gpu(legacy, 8)
-		delete(older, "numXCC")
-		return map[string]map[string]interface{}{small: gpu(small, 4), large: gpu(large, 8), legacy: older}
-	}
-	devices, addresses, indices, err := enumerateAllPossibleDevices(true)
+	const small, large = "0000:05:00.0", "0000:e3:00.0"
+	four := profileGPU(small)
+	four["vramBytes"] = uint64(36860*4) << 20
+	stubGPUs(t, map[string]map[string]interface{}{small: four, large: profileGPU(large)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350XProfiles})
+	devices, addresses, indices, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
+	require.NotContains(t, devices, "gpu-0-qpx-nps1")
+	require.Contains(t, devices, "gpu-1-qpx-nps1")
+	require.NotContains(t, devices, "gpu-1-cpx-nps2")
 	for name, want := range map[string]int64{
-		"gpu-0-cpx-nps1": 4, "gpu-0-cpx-nps4": 4,
-		"gpu-1-cpx-nps1": 8, "gpu-1-cpx-nps4": 8,
-		"gpu-2-cpx-nps1": 8, "gpu-0-dpx-nps1": 2,
+		"gpu-0-cpx-nps1": 4, "gpu-1-cpx-nps1": 8, "gpu-0-dpx-nps1": 2,
 	} {
 		require.Contains(t, devices, name)
 		d := devices[name].GetDevice()
@@ -50,4 +40,38 @@ func TestCPXCapacityPerGPU(t *testing.T) {
 	_, err = ps.ReserveClaim("fifth", testShares("fifth", name))
 	require.Error(t, err)
 	require.False(t, ps.HasReservation("fifth"))
+}
+
+func TestSingleShareCPXProfile(t *testing.T) {
+	const addr, name = "0000:e3:00.0", "gpu-0-cpx-nps1"
+	stubGPUs(t, map[string]map[string]interface{}{addr: profileGPU(addr)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{
+		0: {{Compute: "cpx", Memory: "nps1", PartitionCount: 1}},
+	})
+	devices, addresses, indices, err := enumerateAllPossibleDevices(true, nil)
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	require.Contains(t, devices, name)
+	d := devices[name].GetDevice()
+	require.Nil(t, d.AllowMultipleAllocations)
+	require.Nil(t, d.Capacity["memory"].RequestPolicy)
+	ps := newTestPartitionState(addresses, indices, devices)
+	_, err = ps.ReserveClaim("first", testShares("first", name))
+	require.NoError(t, err)
+	_, err = ps.ReserveClaim("second", testShares("second", name))
+	require.Error(t, err)
+}
+
+func TestSyntheticMemoryModeMustWorkOnEveryPartitionableGPU(t *testing.T) {
+	const first, second = "0000:05:00.0", "0000:e3:00.0"
+	stubGPUs(t, map[string]map[string]interface{}{first: profileGPU(first), second: profileGPU(second)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350XProfiles, 1: mi300XProfiles})
+	devices, _, _, err := enumerateAllPossibleDevices(true, nil)
+	require.NoError(t, err)
+	for _, prefix := range []string{"gpu-0-", "gpu-1-"} {
+		require.Contains(t, devices, prefix+"dpx-nps1")
+		require.Contains(t, devices, prefix+"cpx-nps1")
+		require.NotContains(t, devices, prefix+"dpx-nps2")
+		require.NotContains(t, devices, prefix+"cpx-nps4")
+	}
 }

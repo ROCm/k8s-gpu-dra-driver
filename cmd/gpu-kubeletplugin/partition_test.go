@@ -470,7 +470,7 @@ func TestPartitionState_ApplyMemoryTaints_TaintsIncompatibleDevices(t *testing.T
 	// Build allocatable map with one device per valid partition config
 	allocatable := make(AllocatableDevices)
 
-	for _, cfg := range consts.ValidPartitionConfigs {
+	for _, cfg := range mi300XProfiles {
 		sp := &SyntheticPartitionDevice{
 			GPUIndex:         0,
 			ComputePartition: cfg.Compute,
@@ -729,7 +729,7 @@ func TestPartitionState_BuildDevices_SortedByName(t *testing.T) {
 	// several synthetic devices across two GPUs and multiple partition configs.
 	allocatable := make(AllocatableDevices)
 	for _, gpuIndex := range []int{1, 0} {
-		for _, cfg := range consts.ValidPartitionConfigs {
+		for _, cfg := range mi300XProfiles {
 			dev := &SyntheticPartitionDevice{
 				GPUIndex:         gpuIndex,
 				ComputePartition: cfg.Compute,
