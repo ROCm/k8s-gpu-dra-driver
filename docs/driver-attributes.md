@@ -256,16 +256,19 @@ This mode requires Kubernetes 1.36+ with DRA beta features enabled.
    mode, compatible memory modes and number of partitions.
 2. The driver advertises one virtual device per supported compute and memory
    pair. Memory mode applies across the node, so the driver keeps only memory
-   modes supported by every partitionable GPU on that node. A GPU without a
-   compute partition control that reports partitioning as unsupported through
-   AMD SMI remains a full GPU, with no partition attributes.
+   modes supported by every partitionable GPU on that node. A GPU with neither
+   `current_compute_partition` nor XCP children remains a whole device even
+   if AMD SMI lists profiles. The driver also accepts `NOT_SUPPORTED` and
+   `NOT_YET_IMPLEMENTED` for these GPUs. A read error on an existing control
+   prevents discovery until the driver can verify the compute mode.
 3. During claim preparation the driver sets the requested memory mode on the
    node and waits for all partitionable GPUs to report that mode across kubelet
    retries. It then applies the compute mode to the selected GPU. Preparation
-   checks the actual compute mode before creating the claim's CDI specification.
-   For partitioned modes, the number of visible devices must match the profile
-   before the driver maps the assigned slot. Kubelet retries preparation if
-   the counts differ.
+   verifies the compute mode, including SPX, before creating the claim's CDI
+   specification. For partitioned modes, the number of visible devices must
+   match the profile before the driver maps the assigned slot. The driver
+   holds the reservation and polls for up to one second. If verification still
+   fails, it releases the reservation and kubelet retries preparation.
 4. Per-GPU shared counters (mutex) prevent conflicting partition modes from
    being allocated on the same GPU simultaneously.
 5. Device taints (`NoExecute`) are applied to devices whose memory mode
@@ -292,6 +295,10 @@ For example, a GPU in NPS2 can advertise `spx-nps1` even if the current
 `available_compute_partition` file omits SPX. If a reload fails to converge
 within ten minutes, the next retry reports the requested memory mode and
 the PCI addresses and actual modes of the GPUs that have yet to switch.
+
+If the plugin restarts during a checkpointed reload, it retries GPU discovery
+once per second until the reserved GPUs are available or the original
+ten-minute deadline expires. A restart does not reset the deadline.
 
 Discovery skips profiles with unusable counts or memory masks. An unexpected
 AMD SMI query error, conflicting counts for the same pair, or a partitionable

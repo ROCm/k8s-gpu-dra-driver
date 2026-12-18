@@ -128,3 +128,37 @@ func TestDiscoverPartitionRequiresCompleteProfile(t *testing.T) {
 	require.ErrorContains(t, err, "slot 4")
 	require.ErrorContains(t, err, bdf)
 }
+
+func TestDiscoverPartitionWaitsForReadback(t *testing.T) {
+	const pci = "0000:05:00.0"
+	for _, mode := range []string{"spx", "dpx"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := profileGPU(pci)
+			parent["computePartitionType"] = mode
+			device := &SyntheticPartitionDevice{PCIAddress: pci, ComputePartition: mode, PartitionCount: 1}
+			ready := map[string]map[string]interface{}{pci: parent}
+			first := profileGPU(pci)
+			first["computePartitionType"] = ""
+			slot, card, render := 0, 1, 128
+			if mode == "dpx" {
+				first["computePartitionType"] = mode
+				device.PartitionCount = 2
+				slot, card, render = 1, 2, 129
+				ready["xcp"] = map[string]interface{}{"pciAddr": pci, "computePartitionType": mode, "card": card, "renderD": render}
+			}
+			stubGPUs(t, ready)
+			complete := getAMDGPUs
+			getAMDGPUs = func() map[string]map[string]interface{} {
+				getAMDGPUs = complete
+				return map[string]map[string]interface{}{pci: first}
+			}
+			ps := newTestPartitionState(map[int]string{0: pci}, []int{0}, nil)
+			ps.assignedSlots[0] = map[string]int{"share": slot}
+			state := DeviceState{partitionState: ps}
+			gotCard, gotRender, err := state.discoverPartitionDeviceNodes(device, "share")
+			require.NoError(t, err)
+			require.Equal(t, card, gotCard)
+			require.Equal(t, render, gotRender)
+		})
+	}
+}

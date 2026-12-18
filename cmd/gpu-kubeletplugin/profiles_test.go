@@ -202,3 +202,40 @@ func TestWholeGPUOnlyNode(t *testing.T) {
 	require.Equal(t, "Instinct_MI210", *d.Attributes["productName"].StringValue)
 	require.NotContains(t, d.Capacity, resourceapi.QualifiedName("partitions"))
 }
+
+func TestProfilesRequireComputeControl(t *testing.T) {
+	const guest, host = "0000:05:00.0", "0000:06:00.0"
+	gpu := profileGPU(guest)
+	gpu["computePartitionType"] = ""
+	gpu["computeModeMissing"] = true
+	stubGPUs(t, map[string]map[string]interface{}{guest: gpu, host: profileGPU(host)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350XProfiles})
+
+	devices, _, indices, err := enumerateAllPossibleDevices(true)
+	require.NoError(t, err)
+	require.Equal(t, []int{1}, indices)
+	require.Contains(t, devices, "gpu-1-128")
+	require.NotContains(t, devices, "gpu-0-spx-nps1")
+	require.Contains(t, devices, "gpu-1-cpx-nps2")
+}
+
+func TestProfilesWithUnreadableComputeControl(t *testing.T) {
+	const addr = "0000:05:00.0"
+	gpu := profileGPU(addr)
+	gpu["computePartitionType"] = ""
+	stubGPUs(t, map[string]map[string]interface{}{addr: gpu})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles})
+	_, _, _, err := enumerateAllPossibleDevices(true)
+	require.ErrorContains(t, err, "current_compute_partition")
+}
+
+func TestMissingComputeControlWithXCPChildren(t *testing.T) {
+	const addr = "0000:05:00.0"
+	gpu := profileGPU(addr)
+	gpu["computePartitionType"] = ""
+	gpu["computeModeMissing"] = true
+	stubGPUs(t, map[string]map[string]interface{}{addr: gpu, "amdgpu_xcp_1": profileGPU(addr)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles})
+	_, _, _, err := enumerateAllPossibleDevices(true)
+	require.ErrorContains(t, err, addr)
+}

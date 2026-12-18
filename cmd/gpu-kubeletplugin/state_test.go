@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
@@ -908,4 +909,65 @@ func TestUnprepareAfterRestartWithMissingPartitionProfile(t *testing.T) {
 	require.Empty(t, saved.AssignedSlots)
 	require.Empty(t, saved.GPUComputeModes)
 	require.Empty(t, saved.ActiveMemoryMode)
+}
+
+func TestStartupDiscoveryDuringReload(t *testing.T) {
+	const a, b = "0000:05:00.0", "0000:06:00.0"
+	require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=true"))
+	t.Cleanup(func() { require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=false")) })
+	for _, scenario := range []string{"SMI unavailable", "no GPUs", "missing reserved GPU", "no marker", "expired marker"} {
+		t.Run(scenario, func(t *testing.T) {
+			config := &Config{flags: &Flags{nodeName: "node", cdiRoot: t.TempDir(), kubeletPluginsDirectoryPath: t.TempDir()}}
+			cm, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+			require.NoError(t, err)
+			cp := newCheckpoint()
+			if scenario != "no marker" {
+				triggered := time.Now()
+				if scenario == "expired marker" {
+					triggered = triggered.Add(-kmmReloadDeadline)
+				}
+				cp.V1.MemoryReload = &MemoryReloadMarker{Mode: "nps1", TriggeredAtUnix: triggered.Unix()}
+				cp.V1.GPUComputeModes = map[int]string{1: "cpx"}
+				cp.V1.AssignedSlots = map[int]map[string]int{1: {"claim/share": 0}}
+				require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+			}
+
+			gpus := map[string]map[string]interface{}{a: profileGPU(a), b: profileGPU(b)}
+			stubGPUs(t, gpus)
+			stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350PProfiles})
+			// The first snapshot is taken while the module is being loaded.
+			readyGPUs, readyProfiles := getAMDGPUs, initPartitionConfigs
+			getAMDGPUs = func() map[string]map[string]interface{} {
+				getAMDGPUs = readyGPUs
+				switch scenario {
+				case "no GPUs":
+					return nil
+				case "missing reserved GPU":
+					return map[string]map[string]interface{}{a: gpus[a]}
+				default:
+					return gpus
+				}
+			}
+			initPartitionConfigs = func(addresses map[int]string) (map[int][]consts.PartitionConfig, error) {
+				initPartitionConfigs = readyProfiles
+				switch len(addresses) {
+				case 0:
+					return map[int][]consts.PartitionConfig{}, nil
+				case 1:
+					return map[int][]consts.PartitionConfig{0: mi350PProfiles}, nil
+				default:
+					return nil, errors.New("SMI unavailable")
+				}
+			}
+			state, err := NewDeviceState(config)
+			if scenario == "no marker" || scenario == "expired marker" {
+				require.ErrorContains(t, err, "SMI unavailable")
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, state.allocatable, "gpu-1-cpx-nps1")
+			require.Equal(t, cp.V1.MemoryReload, state.partitionState.GetMemoryReloadMarker())
+			require.True(t, state.partitionState.HasReservation("claim"))
+		})
+	}
 }

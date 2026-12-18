@@ -39,7 +39,7 @@ type partitionProfile struct {
 
 // InitPartitionConfigs binds the physical GPUs once for both discovery and
 // subsequent partition changes. XCP child handles do not support this query.
-// A nil slice indicates an explicit NOT_SUPPORTED response for that GPU.
+// A nil slice indicates that the profile query is unsupported or unimplemented.
 func InitPartitionConfigs(addresses map[int]string) (map[int][]consts.PartitionConfig, error) {
 	if err := Init(addresses); err != nil {
 		return nil, fmt.Errorf("initialize AMD SMI: %w", err)
@@ -54,14 +54,7 @@ func InitPartitionConfigs(addresses map[int]string) (map[int][]consts.PartitionC
 		}
 		var cfg acceleratorProfileConfig
 		status := C.amdsmi_get_gpu_accelerator_partition_profile_config(handle, &cfg)
-		if status == C.AMDSMI_STATUS_NOT_SUPPORTED {
-			configs[idx] = nil
-			continue
-		}
-		if status != C.AMDSMI_STATUS_SUCCESS {
-			return nil, fmt.Errorf("AMD SMI partition profiles for GPU %d (%s): status %d", idx, addr, status)
-		}
-		configs[idx], err = decodePartitionConfig(&cfg)
+		configs[idx], err = decodePartitionConfig(int(status), &cfg)
 		if err != nil {
 			return nil, fmt.Errorf("AMD SMI partition profiles for GPU %d (%s): %w", idx, addr, err)
 		}
@@ -69,7 +62,14 @@ func InitPartitionConfigs(addresses map[int]string) (map[int][]consts.PartitionC
 	return configs, nil
 }
 
-func decodePartitionConfig(cfg *acceleratorProfileConfig) ([]consts.PartitionConfig, error) {
+func decodePartitionConfig(status int, cfg *acceleratorProfileConfig) ([]consts.PartitionConfig, error) {
+	switch status {
+	case C.AMDSMI_STATUS_NOT_SUPPORTED, C.AMDSMI_STATUS_NOT_YET_IMPLEMENTED:
+		return nil, nil
+	case C.AMDSMI_STATUS_SUCCESS:
+	default:
+		return nil, fmt.Errorf("status %d", status)
+	}
 	if int(cfg.num_profiles) > len(cfg.profiles) {
 		return nil, fmt.Errorf("too many profiles: %d", cfg.num_profiles)
 	}

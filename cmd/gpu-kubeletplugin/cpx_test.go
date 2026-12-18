@@ -14,9 +14,6 @@ func TestCPXCapacityPerGPU(t *testing.T) {
 	const small, large = "0000:05:00.0", "0000:e3:00.0"
 	four := profileGPU(small)
 	four["vramBytes"] = uint64(36860*4) << 20
-	// Current-mode sysfs and partial KFD data cannot describe all profiles.
-	four["availableComputePartitions"] = "SPX, DPX"
-	four["numXCC"] = 0
 	stubGPUs(t, map[string]map[string]interface{}{small: four, large: profileGPU(large)})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350XProfiles})
 	devices, addresses, indices, err := enumerateAllPossibleDevices(true)

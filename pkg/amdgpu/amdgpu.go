@@ -298,22 +298,8 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 			"productName":          productName,
 		}
 
-		if computePartitionType != "" {
-			if modes, err := os.ReadFile(filepath.Join(path, "available_compute_partition")); err == nil {
-				deviceInfo["availableComputePartitions"] = string(modes)
-			}
-			if modes, err := os.ReadFile(filepath.Join(path, "available_memory_partition")); err == nil {
-				deviceInfo["availableMemoryPartitions"] = string(modes)
-			}
-		}
-
 		// Add SIMD and CU information from topology if available
 		if info, exists := topologyInfo[renderD]; exists {
-			// Omit the key only for legacy KFD data. An explicit zero tells
-			// discovery that the GPU's XCC count cannot be trusted.
-			if info.GPUXCCCount > 0 || info.xccIncomplete {
-				deviceInfo["numXCC"] = info.GPUXCCCount
-			}
 			deviceInfo["simdCount"] = info.SimdCount
 			deviceInfo["simdPerCU"] = info.SimdPerCU
 			deviceInfo["cuCount"] = info.CUCount
@@ -432,8 +418,6 @@ func AMDGPU(cardName string) bool {
 	return false
 }
 
-var errTopologyPropertyMissing = errors.New("topology property not found")
-
 // ParseTopologyProperties parse for a property value in kfd topology file
 // The format is usually one entry per line <name> <value>.  Examples in
 // testdata/topology-parsing/.
@@ -443,7 +427,7 @@ func ParseTopologyProperties(path string, re *regexp.Regexp) (int64, error) {
 		return 0, e
 	}
 
-	e = fmt.Errorf("%w: %s", errTopologyPropertyMissing, re)
+	e = fmt.Errorf("topology property not found: %s", re)
 	v := int64(0)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -510,8 +494,6 @@ type TopologyInfo struct {
 	SimdPerCU      int    // SIMD units per compute unit
 	CUCount        int    // Computed: SimdCount / SimdPerCU
 	VramBytes      uint64 // VRAM size in bytes
-	GPUXCCCount    int    // Total XCCs across all KFD nodes of this physical GPU
-	xccIncomplete  bool   // Missing on some siblings, invalid, or unreadable
 	GfxTarget      string // LLVM target name (e.g., "gfx942"); empty when KFD reports none
 }
 
@@ -534,7 +516,6 @@ func GfxTargetName(version, asicRevision int64) string {
 var topoDrmRenderMinorRe = regexp.MustCompile(`drm_render_minor\s(\d+)`)
 var topoGfxTargetVersionRe = regexp.MustCompile(`gfx_target_version\s(\d+)`)
 var topoCapabilityRe = regexp.MustCompile(`capability\s(\d+)`)
-var topoNumXCCRe = regexp.MustCompile(`^num_xcc\b\s*(.*)$`)
 var topoSimdCountRe = regexp.MustCompile(`simd_count\s(\d+)`)
 var topoSimdPerCuRe = regexp.MustCompile(`simd_per_cu\s(\d+)`)
 var topoSizeInBytesRe = regexp.MustCompile(`size_in_bytes\s(\d+)`)
@@ -550,11 +531,6 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 	}
 
 	topologyInfoMap := make(map[int]*TopologyInfo)
-	type xccTotal struct {
-		count            int
-		missing, invalid bool
-	}
-	xccByGPU := make(map[string]xccTotal)
 	var nodeFiles []string
 	var err error
 
@@ -594,20 +570,6 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		dev := (locationId >> 3) & 0x1f
 		bus := (locationId >> 8) & 0xff
 		devID := fmt.Sprintf("%04x:%02x:%02x:0", domain, bus, dev)
-
-		// CPX exposes one partition per XCC. KFD reports num_xcc per
-		// active partition, so group sibling nodes by their physical GPU.
-		total := xccByGPU[devID]
-		n, err := ParseTopologyProperties(nodeFile, topoNumXCCRe)
-		switch {
-		case errors.Is(err, errTopologyPropertyMissing):
-			total.missing = true
-		case err != nil || n <= 0:
-			total.invalid = true
-		default:
-			total.count += int(n)
-		}
-		xccByGPU[devID] = total
 
 		// Extract node ID from file path
 		nodeIndex := filepath.Base(filepath.Dir(nodeFile))
@@ -672,15 +634,5 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		}
 	}
 
-	for _, info := range topologyInfoMap {
-		total := xccByGPU[info.UniqueID]
-		// All siblings omitting num_xcc is the legacy case. A partial
-		// sum would overstate each partition's memory and compute share.
-		if total.invalid || (total.missing && total.count > 0) {
-			info.xccIncomplete = true
-			continue
-		}
-		info.GPUXCCCount = total.count
-	}
 	return topologyInfoMap
 }

@@ -87,7 +87,7 @@ func TestDecodePartitionConfig(t *testing.T) {
 		p.num_partitions = 1 << i
 		p.memory_caps[0] = 1 << (3 - i)
 	}
-	got, err := decodePartitionConfig(&cfg)
+	got, err := decodePartitionConfig(0, &cfg)
 	require.NoError(t, err)
 	require.Equal(t, []consts.PartitionConfig{
 		{Compute: "spx", Memory: "nps8", PartitionCount: 1},
@@ -97,6 +97,17 @@ func TestDecodePartitionConfig(t *testing.T) {
 	}, got)
 
 	cfg.num_profiles = 33 // AMD SMI 27.2 has room for 32 profiles.
-	_, err = decodePartitionConfig(&cfg)
+	_, err = decodePartitionConfig(0, &cfg)
 	require.ErrorContains(t, err, "too many profiles")
+}
+
+func TestPartitionProfileQueryStatus(t *testing.T) {
+	var cfg acceleratorProfileConfig
+	for _, status := range []int{2, 3} { // NOT_SUPPORTED, NOT_YET_IMPLEMENTED
+		configs, err := decodePartitionConfig(status, &cfg)
+		require.NoError(t, err)
+		require.Nil(t, configs)
+	}
+	_, err := decodePartitionConfig(30, &cfg) // BUSY
+	require.ErrorContains(t, err, "status 30")
 }

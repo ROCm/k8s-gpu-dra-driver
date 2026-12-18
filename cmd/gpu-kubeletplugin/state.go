@@ -43,6 +43,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	configapi "github.com/ROCm/k8s-gpu-dra-driver/api/amd.com/resource/gpu/v1alpha1"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
@@ -55,6 +56,7 @@ import (
 	klog "k8s.io/klog/v2"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
+	checkpointerrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
@@ -106,7 +108,20 @@ type DeviceState struct {
 
 func NewDeviceState(config *Config) (*DeviceState, error) {
 	autoPartition := featuregates.Enabled(featuregates.AutoPartition)
-	allocatable, gpuPCIAddresses, partitionableGPUs, err := enumerateAllPossibleDevices(autoPartition)
+	// Read the marker before discovery: sysfs and SMI may both be unavailable
+	// if the plugin restarted while KMM was replacing the driver.
+	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	if err != nil {
+		return nil, fmt.Errorf("unable to create checkpoint manager: %v", err)
+	}
+	checkpoint := newCheckpoint()
+	checkpointErr := checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint)
+	var recovered *CheckpointV1
+	if checkpointErr == nil {
+		recovered = checkpoint.V1
+	}
+
+	allocatable, gpuPCIAddresses, partitionableGPUs, err := discoverStartupDevices(autoPartition, recovered)
 	if err != nil {
 		return nil, fmt.Errorf("error enumerating devices: %v", err)
 	}
@@ -119,11 +134,6 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 	err = cdi.CreateCommonSpecFile()
 	if err != nil {
 		return nil, fmt.Errorf("unable to create CDI spec file for common edits: %v", err)
-	}
-
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
-	if err != nil {
-		return nil, fmt.Errorf("unable to create checkpoint manager: %v", err)
 	}
 
 	var vfioMgr *VfioPciManager
@@ -164,49 +174,33 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		state.partitionState = NewPartitionState(gpuPCIAddresses, partitionableGPUs, allocatable, kmmEnabled, recoverer)
 	}
 
-	checkpoints, err := state.checkpointManager.ListCheckpoints()
-	if err != nil {
-		return nil, fmt.Errorf("unable to list checkpoints: %v", err)
-	}
-
-	checkpointExists := false
-	for _, c := range checkpoints {
-		if c == DriverPluginCheckpointFile {
-			checkpointExists = true
-			break
-		}
-	}
-
-	if checkpointExists {
-		checkpoint := newCheckpoint()
-		if err := state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-			klog.Warningf("Failed to read checkpoint for state recovery: %v", err)
-			return state, nil
-		}
-		// Recover partition state from checkpoint if synthetic-partition is enabled
-		if autoPartition && state.partitionState != nil {
-			state.partitionState.RecoverFromCheckpoint(
-				checkpoint.V1.ActiveMemoryMode,
-				checkpoint.V1.GPUComputeModes,
-				checkpoint.V1.MemoryReload,
-				checkpoint.V1.PreparedClaims,
-				checkpoint.V1.AssignedSlots,
-			)
-		}
-		if state.recoverVfioConversions(checkpoint.V1.VfioConversions) {
-			state.saveVfioConversions(checkpoint)
-			if err := state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-				klog.Warningf("Failed to remove stale VFIO conversion intents from checkpoint: %v", err)
-			}
+	if errors.Is(checkpointErr, checkpointerrors.ErrCheckpointNotFound) {
+		if err := checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+			return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
 		}
 		return state, nil
 	}
-
-	checkpoint := newCheckpoint()
-	if err := state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-		return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
+	if checkpointErr != nil {
+		klog.Warningf("Failed to read checkpoint for state recovery: %v", checkpointErr)
+		return state, nil
 	}
 
+	// Recover partition state from checkpoint if synthetic-partition is enabled
+	if autoPartition && state.partitionState != nil {
+		state.partitionState.RecoverFromCheckpoint(
+			checkpoint.V1.ActiveMemoryMode,
+			checkpoint.V1.GPUComputeModes,
+			checkpoint.V1.MemoryReload,
+			checkpoint.V1.PreparedClaims,
+			checkpoint.V1.AssignedSlots,
+		)
+	}
+	if state.recoverVfioConversions(checkpoint.V1.VfioConversions) {
+		state.saveVfioConversions(checkpoint)
+		if err := state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+			klog.Warningf("Failed to remove stale VFIO conversion intents from checkpoint: %v", err)
+		}
+	}
 	return state, nil
 }
 
@@ -972,15 +966,13 @@ func (s *DeviceState) buildDeviceCDIEdits(card, renderD int) (*cdispec.Container
 	}, nil
 }
 
-// discoverPartitionDeviceNodes re-reads sysfs to find the card/renderD indices
-// for a synthetic-partition device after GPU partitioning has been applied.
-// For SPX (full GPU), it uses the parent GPU's card/renderD.
-// For partitioned modes, it reads XCP platform devices from sysfs and selects the
-// one matching the partition slot reserved for shareKey.
-func (s *DeviceState) discoverPartitionDeviceNodes(device *SyntheticPartitionDevice, shareKey string) (card, renderD int, err error) {
-	if s.partitionState == nil {
-		return 0, 0, fmt.Errorf("partition state not available for partition device discovery")
-	}
+type partitionDev struct {
+	card    int
+	renderD int
+}
+
+// readPartitionNodes validates one sysfs snapshot before assigning any slots.
+func readPartitionNodes(device *SyntheticPartitionDevice) ([]partitionDev, error) {
 	gpuIndex, gpuPCIAddr, computeMode := device.GPUIndex, device.PCIAddress, device.ComputePartition
 
 	// GetAMDGPUs re-reads current_compute_partition after ApplyPartition.
@@ -988,24 +980,20 @@ func (s *DeviceState) discoverPartitionDeviceNodes(device *SyntheticPartitionDev
 	allGPUs := getAMDGPUs()
 	parent, ok := allGPUs[gpuPCIAddr]
 	if !ok {
-		return 0, 0, fmt.Errorf("parent GPU %d (%s) missing during readback of compute mode %q", gpuIndex, gpuPCIAddr, computeMode)
+		return nil, fmt.Errorf("parent GPU %d (%s) missing during readback of compute mode %q", gpuIndex, gpuPCIAddr, computeMode)
 	}
 	actual, _ := parent["computePartitionType"].(string)
 	if actual == "" {
-		return 0, 0, fmt.Errorf("GPU %d (%s) requested compute mode %q, current_compute_partition unreadable", gpuIndex, gpuPCIAddr, computeMode)
+		return nil, fmt.Errorf("GPU %d (%s) requested compute mode %q, current_compute_partition unreadable", gpuIndex, gpuPCIAddr, computeMode)
 	}
 	if actual != computeMode {
-		return 0, 0, fmt.Errorf("GPU %d (%s) requested compute mode %q, observed %q", gpuIndex, gpuPCIAddr, computeMode, actual)
+		return nil, fmt.Errorf("GPU %d (%s) requested compute mode %q, observed %q", gpuIndex, gpuPCIAddr, computeMode, actual)
 	}
 	if computeMode == consts.ComputePartitionSPX {
-		return parent["card"].(int), parent["renderD"].(int), nil
+		return []partitionDev{{card: parent["card"].(int), renderD: parent["renderD"].(int)}}, nil
 	}
 
 	// Collect partitions belonging to this GPU
-	type partitionDev struct {
-		card    int
-		renderD int
-	}
 	var partitions []partitionDev
 
 	for _, gpuInfoMap := range allGPUs {
@@ -1021,9 +1009,38 @@ func (s *DeviceState) discoverPartitionDeviceNodes(device *SyntheticPartitionDev
 
 	// A missing card shifts subsequent slots even when the requested slot is in bounds.
 	if len(partitions) != device.PartitionCount {
-		return 0, 0, fmt.Errorf("GPU %d (%s) in %s mode expected %d partitions, found %d",
+		return nil, fmt.Errorf("GPU %d (%s) in %s mode expected %d partitions, found %d",
 			gpuIndex, gpuPCIAddr, computeMode, device.PartitionCount, len(partitions))
 	}
+
+	return partitions, nil
+}
+
+// discoverPartitionDeviceNodes re-reads sysfs to find the card/renderD indices
+// for a synthetic-partition device after GPU partitioning has been applied.
+// For SPX (full GPU), it uses the parent GPU's card/renderD.
+// For partitioned modes, it reads XCP platform devices from sysfs and selects the
+// one matching the partition slot reserved for shareKey.
+func (s *DeviceState) discoverPartitionDeviceNodes(device *SyntheticPartitionDevice, shareKey string) (card, renderD int, err error) {
+	if s.partitionState == nil {
+		return 0, 0, fmt.Errorf("partition state not available for partition device discovery")
+	}
+	// The compute mode and XCP nodes may appear at different times after
+	// ApplyPartition. Keep the reservation while waiting, but bound the time
+	// spent holding the DeviceState lock. Never accept a partial snapshot.
+	deadline := time.Now().Add(time.Second)
+	partitions, err := readPartitionNodes(device)
+	for err != nil && time.Now().Before(deadline) {
+		time.Sleep(min(100*time.Millisecond, time.Until(deadline)))
+		partitions, err = readPartitionNodes(device)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if device.ComputePartition == consts.ComputePartitionSPX {
+		return partitions[0].card, partitions[0].renderD, nil
+	}
+	gpuIndex, gpuPCIAddr, computeMode := device.GPUIndex, device.PCIAddress, device.ComputePartition
 
 	// Sort partitions by card index for deterministic assignment
 	sort.Slice(partitions, func(i, j int) bool {

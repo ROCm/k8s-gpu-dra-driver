@@ -35,7 +35,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"time"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdsmi"
@@ -214,6 +216,7 @@ func enumerateAMDGPUs(
 
 	// Filter before assigning indices so skipped entries leave no gaps.
 	keys := make([]string, 0, len(allAMDGPUs))
+	xcpParents := sets.New[string]()
 	for key, gpu := range allAMDGPUs {
 		pciAddr, ok := gpu["pciAddr"].(string)
 		if !ok || pciAddr == "" {
@@ -223,6 +226,7 @@ func enumerateAMDGPUs(
 		// Keep XCP children in allAMDGPUs for wholeGPUBaseline, but bind
 		// and query only the physical PCI devices when auto-partitioning.
 		if enableSyntheticPartition && pciAddr != key {
+			xcpParents.Insert(pciAddr)
 			continue
 		}
 		keys = append(keys, key)
@@ -242,6 +246,26 @@ func enumerateAMDGPUs(
 		configs, err = initPartitionConfigs(gpuPCIAddresses)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		// Guests may report profiles without exposing the compute control.
+		// Exclude them before intersecting node-wide memory modes. A failed
+		// read of an existing control cannot establish whole-GPU mode.
+		for idx, addr := range keys {
+			gpu := allAMDGPUs[addr]
+			profiles, found := configs[idx]
+			switch {
+			case !found:
+				return nil, nil, nil, fmt.Errorf("missing AMD SMI profile result for GPU %d (%s)", idx, addr)
+			case gpu["computeModeMissing"] == true:
+				if xcpParents.Has(addr) {
+					return nil, nil, nil, fmt.Errorf("GPU %d (%s) has XCP devices but no compute partition control", idx, addr)
+				}
+				configs[idx] = nil
+			case gpu["computePartitionType"] == "":
+				return nil, nil, nil, fmt.Errorf("GPU %d (%s): current_compute_partition unreadable", idx, addr)
+			case profiles == nil:
+				return nil, nil, nil, fmt.Errorf("no AMD SMI partition profiles for GPU %d (%s), cannot confirm whole-GPU mode", idx, addr)
+			}
 		}
 		memoryModes = commonMemoryModes(configs)
 		if memoryModes != nil && len(memoryModes) == 0 {
@@ -276,10 +300,7 @@ func enumerateAMDGPUs(
 			var totalMemory uint64
 			simdUnits, computeUnits, totalMemory = wholeGPUBaseline(allAMDGPUs, pciAddr)
 
-			gpuConfigs, found := configs[gpuIndex]
-			if !found || (gpuConfigs == nil && gpuInfoMap["computeModeMissing"] != true) {
-				return nil, nil, nil, fmt.Errorf("no AMD SMI partition profiles for GPU %d (%s), cannot confirm whole-GPU mode", gpuIndex, pciAddr)
-			}
+			gpuConfigs := configs[gpuIndex]
 			if gpuConfigs == nil {
 				// GPU doesn't support partitioning - advertise as a normal full GPU
 				amdGpuInfo := &AmdGpuInfo{
@@ -418,6 +439,41 @@ func enumerateAMDGPUs(
 	}
 
 	return alldevices, gpuPCIAddresses, partitionableGPUs, nil
+}
+
+// discoverStartupDevices retries only during a checkpointed reload. An empty
+// inventory during module unload would otherwise look like a converged reload.
+func discoverStartupDevices(autoPartition bool, recovered *CheckpointV1) (AllocatableDevices, map[int]string, []int, error) {
+	if !autoPartition || recovered == nil || recovered.MemoryReload == nil {
+		return enumerateAllPossibleDevices(autoPartition)
+	}
+	reload := recovered.MemoryReload
+	deadline := time.Unix(reload.TriggeredAtUnix, 0).Add(kmmReloadDeadline)
+	for {
+		devices, addresses, indices, err := enumerateAllPossibleDevices(autoPartition)
+		if err == nil && len(indices) == 0 {
+			err = errors.New("no partitionable GPUs visible during driver reload")
+		}
+		if err == nil {
+			for idx := range recovered.GPUComputeModes {
+				if !slices.Contains(indices, idx) {
+					err = fmt.Errorf("reserved GPU %d unavailable during driver reload", idx)
+					break
+				}
+			}
+		}
+		if err == nil {
+			return devices, addresses, indices, nil
+		}
+		if time.Until(deadline) <= 0 {
+			return nil, nil, nil, fmt.Errorf("discovery during reload to %s timed out: %w", reload.Mode, err)
+		}
+		klog.Warningf("Retrying GPU discovery during reload to %s: %v", reload.Mode, err)
+		// Init caches PCI bindings even if a subsequent profile query fails.
+		// Rebind to the reloaded driver on the next attempt.
+		amdsmi.Shutdown()
+		time.Sleep(min(time.Second, time.Until(deadline)))
+	}
 }
 
 // enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
