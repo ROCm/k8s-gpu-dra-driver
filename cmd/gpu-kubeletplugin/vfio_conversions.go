@@ -23,6 +23,7 @@ import (
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/featuregates"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	klog "k8s.io/klog/v2"
 )
@@ -212,6 +213,7 @@ func (s *DeviceState) recoverVfioConversions(records map[string]map[string]*Vfio
 				ComputeUnits:     rec.ComputeUnits,
 				SimdUnits:        rec.SimdUnits,
 				NumaNode:         rec.NumaNode,
+				AllowSharing:     shareable(featuregates.Enabled(featuregates.WholeGPUSharing), rec.PCIAddress, rec.MemoryBytes),
 				pciBusIDAttr:     pciBusIDAttr,
 				pcieRootAttr:     pcieRootAttr,
 				numaNodeAttr:     numaNodeAttr,

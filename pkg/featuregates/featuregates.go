@@ -74,6 +74,14 @@ const AutoPartition featuregate.Feature = "AutoPartition"
 // driver setting is enabled.
 const DRAListTypeAttributes featuregate.Feature = "DRAListTypeAttributes"
 
+// WholeGPUSharing lets several ResourceClaims share one full GPU through
+// consumable capacity (KEP-5075): full GPUs are published with
+// allowMultipleAllocations, and a claim may request part of the GPU's memory.
+// A claim that requests no memory still gets the whole GPU. The scheduler counts
+// each claim's memory; nothing caps what a container actually uses. Requires
+// Kubernetes 1.36+ (DRAConsumableCapacity). Partitions are unaffected.
+const WholeGPUSharing featuregate.Feature = "WholeGPUSharing"
+
 var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 	DeviceMetadata: {
 		{Default: false, PreRelease: featuregate.Alpha, Version: version.MajorMinor(0, 1)},
@@ -85,6 +93,9 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 		{Default: false, PreRelease: featuregate.Alpha, Version: version.MajorMinor(0, 1)},
 	},
 	DRAListTypeAttributes: {
+		{Default: false, PreRelease: featuregate.Alpha, Version: version.MajorMinor(0, 1)},
+	},
+	WholeGPUSharing: {
 		{Default: false, PreRelease: featuregate.Alpha, Version: version.MajorMinor(0, 1)},
 	},
 }
