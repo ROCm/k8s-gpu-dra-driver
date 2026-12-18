@@ -16,7 +16,7 @@ func TestCPXCapacityPerGPU(t *testing.T) {
 	four["vramBytes"] = uint64(36860*4) << 20
 	stubGPUs(t, map[string]map[string]interface{}{small: four, large: profileGPU(large)})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350XProfiles})
-	devices, addresses, indices, err := enumerateAllPossibleDevices(true)
+	devices, addresses, indices, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
 	require.NotContains(t, devices, "gpu-0-qpx-nps1")
 	require.Contains(t, devices, "gpu-1-qpx-nps1")
@@ -48,7 +48,7 @@ func TestSingleShareCPXProfile(t *testing.T) {
 	stubProfiles(t, map[int][]consts.PartitionConfig{
 		0: {{Compute: "cpx", Memory: "nps1", PartitionCount: 1}},
 	})
-	devices, addresses, indices, err := enumerateAllPossibleDevices(true)
+	devices, addresses, indices, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
 	require.Len(t, devices, 1)
 	require.Contains(t, devices, name)
@@ -66,7 +66,7 @@ func TestSyntheticMemoryModeMustWorkOnEveryPartitionableGPU(t *testing.T) {
 	const first, second = "0000:05:00.0", "0000:e3:00.0"
 	stubGPUs(t, map[string]map[string]interface{}{first: profileGPU(first), second: profileGPU(second)})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350XProfiles, 1: mi300XProfiles})
-	devices, _, _, err := enumerateAllPossibleDevices(true)
+	devices, _, _, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
 	for _, prefix := range []string{"gpu-0-", "gpu-1-"} {
 		require.Contains(t, devices, prefix+"dpx-nps1")

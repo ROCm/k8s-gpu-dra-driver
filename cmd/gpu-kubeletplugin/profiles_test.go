@@ -100,7 +100,7 @@ func TestHardwareProfilesDriveDiscovery(t *testing.T) {
 			}
 			stubGPUs(t, map[string]map[string]interface{}{pci: gpu})
 			stubProfiles(t, map[int][]consts.PartitionConfig{0: tc.configs})
-			devices, addresses, indices, err := enumerateAllPossibleDevices(true)
+			devices, addresses, indices, err := enumerateAllPossibleDevices(true, nil)
 			require.NoError(t, err)
 			require.Len(t, devices, len(tc.want))
 			require.Equal(t, []int{0}, indices)
@@ -137,7 +137,7 @@ func TestNodeMemoryIntersectionAndWholeGPU(t *testing.T) {
 	stubProfiles(t, map[int][]consts.PartitionConfig{
 		0: mi350XProfiles, 1: nil, 2: mi300XProfiles,
 	})
-	devices, addresses, indices, err := enumerateAllPossibleDevices(true)
+	devices, addresses, indices, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
 	require.Equal(t, map[int]string{0: a, 1: b, 2: c}, addresses)
 	require.Equal(t, []int{0, 2}, indices)
@@ -158,17 +158,17 @@ func TestProfileFailureIsNotAWholeGPU(t *testing.T) {
 	gpu := profileGPU(addr)
 	stubGPUs(t, map[string]map[string]interface{}{addr: gpu})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: nil})
-	_, _, _, err := enumerateAllPossibleDevices(true)
+	_, _, _, err := enumerateAllPossibleDevices(true, nil)
 	require.ErrorContains(t, err, addr)
 	gpu["computePartitionType"] = ""
-	_, _, _, err = enumerateAllPossibleDevices(true)
+	_, _, _, err = enumerateAllPossibleDevices(true, nil)
 	require.ErrorContains(t, err, addr)
 	initPartitionConfigs = func(map[int]string) (map[int][]consts.PartitionConfig, error) {
 		return nil, fmt.Errorf("SMI unavailable")
 	}
-	_, _, _, err = enumerateAllPossibleDevices(true)
+	_, _, _, err = enumerateAllPossibleDevices(true, nil)
 	require.ErrorContains(t, err, "SMI unavailable")
-	devices, _, _, err := enumerateAllPossibleDevices(false)
+	devices, _, _, err := enumerateAllPossibleDevices(false, nil)
 	require.NoError(t, err)
 	require.Contains(t, devices, "gpu-1-128")
 }
@@ -180,7 +180,7 @@ func TestNoCommonMemoryMode(t *testing.T) {
 		0: {{Compute: "spx", Memory: "nps1", PartitionCount: 1}},
 		1: {{Compute: "cpx", Memory: "nps4", PartitionCount: 8}},
 	})
-	_, _, _, err := enumerateAllPossibleDevices(true)
+	_, _, _, err := enumerateAllPossibleDevices(true, nil)
 	require.ErrorContains(t, err, "no common memory mode")
 }
 
@@ -193,7 +193,7 @@ func TestWholeGPUOnlyNode(t *testing.T) {
 	gpu["computeModeMissing"] = true
 	stubGPUs(t, map[string]map[string]interface{}{pci: gpu})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: nil})
-	devices, _, indices, err := enumerateAllPossibleDevices(true)
+	devices, _, indices, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
 	require.Empty(t, indices)
 	require.Len(t, devices, 1)
@@ -211,7 +211,7 @@ func TestProfilesRequireComputeControl(t *testing.T) {
 	stubGPUs(t, map[string]map[string]interface{}{guest: gpu, host: profileGPU(host)})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350XProfiles})
 
-	devices, _, indices, err := enumerateAllPossibleDevices(true)
+	devices, _, indices, err := enumerateAllPossibleDevices(true, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, indices)
 	require.Contains(t, devices, "gpu-1-128")
@@ -225,7 +225,7 @@ func TestProfilesWithUnreadableComputeControl(t *testing.T) {
 	gpu["computePartitionType"] = ""
 	stubGPUs(t, map[string]map[string]interface{}{addr: gpu})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles})
-	_, _, _, err := enumerateAllPossibleDevices(true)
+	_, _, _, err := enumerateAllPossibleDevices(true, nil)
 	require.ErrorContains(t, err, "current_compute_partition")
 }
 
@@ -236,6 +236,6 @@ func TestMissingComputeControlWithXCPChildren(t *testing.T) {
 	gpu["computeModeMissing"] = true
 	stubGPUs(t, map[string]map[string]interface{}{addr: gpu, "amdgpu_xcp_1": profileGPU(addr)})
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles})
-	_, _, _, err := enumerateAllPossibleDevices(true)
+	_, _, _, err := enumerateAllPossibleDevices(true, nil)
 	require.ErrorContains(t, err, addr)
 }

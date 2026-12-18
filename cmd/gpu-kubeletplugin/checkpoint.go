@@ -55,6 +55,10 @@ type CheckpointV1 struct {
 	GPUComputeModes  map[int]string      `json:"gpuComputeModes,omitempty"`
 	MemoryReload     *MemoryReloadMarker `json:"memoryReload,omitempty"`
 
+	// GPUPCIAddresses records the inventory while partition reservations exist
+	// so a partial rediscovery cannot reassign an existing device name.
+	GPUPCIAddresses map[int]string `json:"gpuPCIAddresses,omitempty"`
+
 	// AssignedSlots records which partition slot each allocation share holds,
 	// keyed gpuIndex -> shareKey -> slot. Persisted at reservation time so a
 	// restart mid-Prepare (notably during an async memory reload) recovers the

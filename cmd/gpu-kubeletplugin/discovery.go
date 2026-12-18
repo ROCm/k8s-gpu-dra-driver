@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	klog "k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 )
 
 func parseDeviceName(name string) (int, int, error) {
@@ -206,15 +207,37 @@ func commonMemoryModes(configs map[int][]consts.PartitionConfig) sets.Set[string
 	return common
 }
 
+// partitionGPUIndices preserves checkpointed names when a GPU is absent.
+// Newly discovered addresses get the free indices in PCI order.
+func partitionGPUIndices(sortedAddresses []string, savedAddresses map[int]string) map[string]int {
+	indices := make(map[string]int, len(sortedAddresses))
+	for idx, addr := range savedAddresses {
+		indices[addr] = idx
+	}
+	next := 0
+	for _, addr := range sortedAddresses {
+		if _, found := indices[addr]; found {
+			continue
+		}
+		for savedAddresses[next] != "" {
+			next++
+		}
+		indices[addr] = next
+		next++
+	}
+	return indices
+}
+
 // enumerateAMDGPUs builds devices from the DRM and KFD entries returned by GetAMDGPUs.
 func enumerateAMDGPUs(
 	allAMDGPUs map[string]map[string]interface{},
 	enableSyntheticPartition bool,
+	recovered *CheckpointV1,
 	mods ...deviceattribute.MachineModifier,
 ) (AllocatableDevices, map[int]string, []int, error) {
 	alldevices := make(AllocatableDevices)
 
-	// Filter before assigning indices so skipped entries leave no gaps.
+	// Assign indices only to physical GPUs in auto-partition mode.
 	keys := make([]string, 0, len(allAMDGPUs))
 	xcpParents := sets.New[string]()
 	for key, gpu := range allAMDGPUs {
@@ -233,14 +256,25 @@ func enumerateAMDGPUs(
 	}
 	sort.Strings(keys)
 
+	var gpuIndices map[string]int
 	var gpuPCIAddresses map[int]string
 	var partitionableGPUs []int
 	var configs map[int][]consts.PartitionConfig
 	var memoryModes sets.Set[string]
 	if enableSyntheticPartition {
+		var savedAddresses map[int]string
+		if recovered != nil {
+			savedAddresses = recovered.GPUPCIAddresses
+			// AMD SMI needs a physical GPU to initialize. An empty snapshot
+			// during recovery is retried until expiry, then permits Unprepare.
+			if len(keys) == 0 && (recovered.MemoryReload != nil || len(recovered.GPUComputeModes) > 0) {
+				return alldevices, nil, nil, nil
+			}
+		}
+		gpuIndices = partitionGPUIndices(keys, savedAddresses)
 		gpuPCIAddresses = make(map[int]string, len(keys))
-		for idx, addr := range keys {
-			gpuPCIAddresses[idx] = addr
+		for _, addr := range keys {
+			gpuPCIAddresses[gpuIndices[addr]] = addr
 		}
 		var err error
 		configs, err = initPartitionConfigs(gpuPCIAddresses)
@@ -250,7 +284,8 @@ func enumerateAMDGPUs(
 		// Guests may report profiles without exposing the compute control.
 		// Exclude them before intersecting node-wide memory modes. A failed
 		// read of an existing control cannot establish whole-GPU mode.
-		for idx, addr := range keys {
+		for _, addr := range keys {
+			idx := gpuIndices[addr]
 			gpu := allAMDGPUs[addr]
 			profiles, found := configs[idx]
 			switch {
@@ -273,7 +308,7 @@ func enumerateAMDGPUs(
 		}
 	}
 
-	for gpuIndex, key := range keys {
+	for _, key := range keys {
 		gpuInfoMap := allAMDGPUs[key]
 		// XCP platform entries use the parent GPU's PCI address for topology.
 		pciAddr := gpuInfoMap["pciAddr"].(string)
@@ -300,6 +335,7 @@ func enumerateAMDGPUs(
 			var totalMemory uint64
 			simdUnits, computeUnits, totalMemory = wholeGPUBaseline(allAMDGPUs, pciAddr)
 
+			gpuIndex := gpuIndices[key]
 			gpuConfigs := configs[gpuIndex]
 			if gpuConfigs == nil {
 				// GPU doesn't support partitioning - advertise as a normal full GPU
@@ -443,30 +479,34 @@ func enumerateAMDGPUs(
 
 // discoverStartupDevices retries only during a checkpointed reload. An empty
 // inventory during module unload would otherwise look like a converged reload.
-func discoverStartupDevices(autoPartition bool, recovered *CheckpointV1) (AllocatableDevices, map[int]string, []int, error) {
-	if !autoPartition || recovered == nil || recovered.MemoryReload == nil {
-		return enumerateAllPossibleDevices(autoPartition)
+func discoverStartupDevices(autoPartition bool, recovered *Checkpoint, cm checkpointmanager.CheckpointManager) (AllocatableDevices, map[int]string, []int, error) {
+	if !autoPartition || recovered == nil {
+		return enumerateAllPossibleDevices(autoPartition, nil)
 	}
-	reload := recovered.MemoryReload
+	cp := recovered.V1
+	reload := cp.MemoryReload
+	if len(cp.GPUComputeModes) > 0 && len(cp.GPUPCIAddresses) == 0 {
+		klog.Warning("Recovering partition reservations by index from a checkpoint without PCI addresses")
+	}
+	if reload == nil {
+		return enumerateAllPossibleDevices(autoPartition, cp)
+	}
 	deadline := time.Unix(reload.TriggeredAtUnix, 0).Add(kmmReloadDeadline)
 	for {
-		devices, addresses, indices, err := enumerateAllPossibleDevices(autoPartition)
-		if err == nil && len(indices) == 0 {
-			err = errors.New("no partitionable GPUs visible during driver reload")
+		devices, addresses, indices, err := enumerateAllPossibleDevices(autoPartition, cp)
+		if time.Until(deadline) <= 0 {
+			klog.Warningf("Reload to %s expired during startup; resuming normal discovery", reload.Mode)
+			cp.MemoryReload = nil
+			if saveErr := cm.CreateCheckpoint(DriverPluginCheckpointFile, recovered); saveErr != nil {
+				return nil, nil, nil, fmt.Errorf("clear expired reload marker: %w", saveErr)
+			}
+			return devices, addresses, indices, err
 		}
 		if err == nil {
-			for idx := range recovered.GPUComputeModes {
-				if !slices.Contains(indices, idx) {
-					err = fmt.Errorf("reserved GPU %d unavailable during driver reload", idx)
-					break
-				}
-			}
+			err = cp.checkReloadInventory(addresses, indices)
 		}
 		if err == nil {
 			return devices, addresses, indices, nil
-		}
-		if time.Until(deadline) <= 0 {
-			return nil, nil, nil, fmt.Errorf("discovery during reload to %s timed out: %w", reload.Mode, err)
 		}
 		klog.Warningf("Retrying GPU discovery during reload to %s: %v", reload.Mode, err)
 		// Init caches PCI bindings even if a subsequent profile query fails.
@@ -474,6 +514,25 @@ func discoverStartupDevices(autoPartition bool, recovered *CheckpointV1) (Alloca
 		amdsmi.Shutdown()
 		time.Sleep(min(time.Second, time.Until(deadline)))
 	}
+}
+
+// The memory reload is node-wide. Wait for the checkpointed inventory, even
+// when the missing GPU is unreserved. Older checkpoints only recorded indices.
+func (cp *CheckpointV1) checkReloadInventory(addresses map[int]string, partitionable []int) error {
+	if len(partitionable) == 0 {
+		return errors.New("no partitionable GPUs visible during driver reload")
+	}
+	for idx, addr := range cp.GPUPCIAddresses {
+		if addresses[idx] != addr {
+			return fmt.Errorf("GPU %d (%s) unavailable during driver reload", idx, addr)
+		}
+	}
+	for idx := range cp.GPUComputeModes {
+		if !slices.Contains(partitionable, idx) {
+			return fmt.Errorf("reserved GPU %d unavailable during driver reload", idx)
+		}
+	}
+	return nil
 }
 
 // enumerateAllPossibleDevices discovers AMD GPUs and returns allocatable devices.
@@ -488,8 +547,8 @@ func discoverStartupDevices(autoPartition bool, recovered *CheckpointV1) (Alloca
 // also returns a map from GPU index to PCI address (for amd-smi targeting) and
 // the list of GPU indices that support partitioning (for building shared
 // counter sets).
-func enumerateAllPossibleDevices(enableSyntheticPartition bool) (AllocatableDevices, map[int]string, []int, error) {
-	alldevices, gpuPCIAddresses, partitionableGPUs, err := enumerateAMDGPUs(getAMDGPUs(), enableSyntheticPartition)
+func enumerateAllPossibleDevices(enableSyntheticPartition bool, recovered *CheckpointV1) (AllocatableDevices, map[int]string, []int, error) {
+	alldevices, gpuPCIAddresses, partitionableGPUs, err := enumerateAMDGPUs(getAMDGPUs(), enableSyntheticPartition, recovered)
 	if err != nil {
 		return nil, nil, nil, err
 	}

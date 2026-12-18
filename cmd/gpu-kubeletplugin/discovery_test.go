@@ -99,7 +99,7 @@ func TestPartitionTopologyUsesParentPCIAddress(t *testing.T) {
 		bdf:            partition(1, 128),
 		"amdgpu_xcp_0": partition(2, 129),
 	}
-	devices, _, _, err := enumerateAMDGPUs(entries, false, deviceattribute.WithFSFromRoot(root))
+	devices, _, _, err := enumerateAMDGPUs(entries, false, nil, deviceattribute.WithFSFromRoot(root))
 	require.NoError(t, err)
 	require.Len(t, devices, 2)
 	for _, name := range []string{"gpu-1-128", "gpu-2-129"} {
@@ -129,7 +129,7 @@ func TestEnumerateAMDGPUsSkipsInvalidPCIAddresses(t *testing.T) {
 	entries[valid]["computeModeMissing"] = true
 	stubProfiles(t, map[int][]consts.PartitionConfig{0: nil})
 	for _, synthetic := range []bool{false, true} {
-		devices, addresses, _, err := enumerateAMDGPUs(entries, synthetic, deviceattribute.WithFSFromRoot(t.TempDir()))
+		devices, addresses, _, err := enumerateAMDGPUs(entries, synthetic, nil, deviceattribute.WithFSFromRoot(t.TempDir()))
 		require.NoError(t, err)
 		require.Len(t, devices, 1)
 		require.Contains(t, devices, "gpu-1-128")
@@ -267,7 +267,7 @@ func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
 		orig := getAMDGPUs
 		getAMDGPUs = func() map[string]map[string]interface{} { return gpus }
 		t.Cleanup(func() { getAMDGPUs = orig })
-		devs, _, _, err := enumerateAllPossibleDevices(true)
+		devs, _, _, err := enumerateAllPossibleDevices(true, nil)
 		require.NoError(t, err)
 		return devs
 	}

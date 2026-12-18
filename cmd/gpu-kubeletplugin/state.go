@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -116,12 +117,12 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 	}
 	checkpoint := newCheckpoint()
 	checkpointErr := checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint)
-	var recovered *CheckpointV1
+	var recovered *Checkpoint
 	if checkpointErr == nil {
-		recovered = checkpoint.V1
+		recovered = checkpoint
 	}
 
-	allocatable, gpuPCIAddresses, partitionableGPUs, err := discoverStartupDevices(autoPartition, recovered)
+	allocatable, gpuPCIAddresses, partitionableGPUs, err := discoverStartupDevices(autoPartition, recovered, checkpointManager)
 	if err != nil {
 		return nil, fmt.Errorf("error enumerating devices: %v", err)
 	}
@@ -215,6 +216,21 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		return nil, fmt.Errorf("unable to sync from checkpoint: %v", err)
 	}
 	preparedClaims := checkpoint.V1.PreparedClaims
+
+	// An expired reload may leave a reserved GPU absent. Reject the whole
+	// Prepare before returning cached CDI devices or rolling back other shares.
+	if s.partitionState != nil && len(checkpoint.V1.GPUPCIAddresses) > 0 && claim.Status.Allocation != nil {
+		for _, result := range claim.Status.Allocation.Devices.Results {
+			if result.Driver != consts.DriverName || result.Pool != s.nodeName {
+				continue
+			}
+			idx, _, _, err := parseSyntheticPartitionDeviceName(result.Device)
+			addr := checkpoint.V1.GPUPCIAddresses[idx]
+			if err == nil && addr != "" && s.partitionState.gpuPCIAddresses[idx] != addr {
+				return nil, fmt.Errorf("reserved GPU %d (%s) is unavailable", idx, addr)
+			}
+		}
+	}
 
 	if preparedClaims[claimUID] != nil {
 		return preparedClaims[claimUID].GetDevices(), nil
@@ -458,6 +474,16 @@ func (s *DeviceState) savePartitionCheckpoint(checkpoint *Checkpoint) {
 	checkpoint.V1.GPUComputeModes = s.partitionState.GetGPUComputeModes()
 	checkpoint.V1.MemoryReload = s.partitionState.GetMemoryReloadMarker()
 	checkpoint.V1.AssignedSlots = s.partitionState.GetAssignedSlots()
+	if len(checkpoint.V1.GPUComputeModes) == 0 {
+		checkpoint.V1.GPUPCIAddresses = nil
+		return
+	}
+	// Retain missing GPUs across checkpoint writes until all reservations
+	// are released. Only present GPUs have a current AMD SMI binding.
+	if checkpoint.V1.GPUPCIAddresses == nil {
+		checkpoint.V1.GPUPCIAddresses = make(map[int]string)
+	}
+	maps.Copy(checkpoint.V1.GPUPCIAddresses, s.partitionState.gpuPCIAddresses)
 }
 
 // rollbackPartitions releases the reservation for the given claim (in-memory
