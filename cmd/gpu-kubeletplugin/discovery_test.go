@@ -99,7 +99,8 @@ func TestPartitionTopologyUsesParentPCIAddress(t *testing.T) {
 		bdf:            partition(1, 128),
 		"amdgpu_xcp_0": partition(2, 129),
 	}
-	devices, _, _ := enumerateAMDGPUs(entries, false, deviceattribute.WithFSFromRoot(root))
+	devices, _, _, err := enumerateAMDGPUs(entries, false, nil, deviceattribute.WithFSFromRoot(root))
+	require.NoError(t, err)
 	require.Len(t, devices, 2)
 	for _, name := range []string{"gpu-1-128", "gpu-2-129"} {
 		d := devices[name]
@@ -125,8 +126,11 @@ func TestEnumerateAMDGPUsSkipsInvalidPCIAddresses(t *testing.T) {
 			"productName": "GPU", "numaNode": 0, "vramBytes": uint64(1 << 30),
 		},
 	}
+	entries[valid]["computeModeMissing"] = true
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: nil})
 	for _, synthetic := range []bool{false, true} {
-		devices, addresses, _ := enumerateAMDGPUs(entries, synthetic, deviceattribute.WithFSFromRoot(t.TempDir()))
+		devices, addresses, _, err := enumerateAMDGPUs(entries, synthetic, nil, deviceattribute.WithFSFromRoot(t.TempDir()))
+		require.NoError(t, err)
 		require.Len(t, devices, 1)
 		require.Contains(t, devices, "gpu-1-128")
 		if synthetic {
@@ -248,6 +252,7 @@ func TestWholeGPUBaselineUnreadableShares(t *testing.T) {
 // shaped GPU maps through enumerateAllPossibleDevices and checks the synthetic
 // devices advertise identical per-partition numbers.
 func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350XProfiles})
 	const pci = "0000:19:00.0"
 	const whole = uint64(309220868096)
 	parentEntry := func(simd, cu int, vram uint64) map[string]interface{} {
@@ -262,7 +267,7 @@ func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
 		orig := getAMDGPUs
 		getAMDGPUs = func() map[string]map[string]interface{} { return gpus }
 		t.Cleanup(func() { getAMDGPUs = orig })
-		devs, _, _, err := enumerateAllPossibleDevices(true)
+		devs, _, _, err := enumerateAllPossibleDevices(true, nil)
 		require.NoError(t, err)
 		return devs
 	}
@@ -277,7 +282,7 @@ func TestEnumerateAllPossibleDevicesSyntheticBaseline(t *testing.T) {
 	}
 	partitioned := run(cpx)
 
-	require.Len(t, spx, len(consts.ValidPartitionConfigs))
+	require.Len(t, spx, len(mi350XProfiles))
 	require.Len(t, partitioned, len(spx))
 	for name, want := range spx {
 		got, ok := partitioned[name]
