@@ -18,6 +18,8 @@ package main
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 
@@ -410,22 +412,25 @@ func IsCompatibleMemoryMode(activeMode, requestedMode string) bool {
 // parseSyntheticPartitionDeviceName parses a device name like "gpu-0-cpx-nps4"
 // and returns the gpuIndex, compute partition mode, and memory partition mode.
 func parseSyntheticPartitionDeviceName(name string) (gpuIndex int, compute, memory string, err error) {
-	_, err = fmt.Sscanf(name, "gpu-%d-", &gpuIndex)
-	if err != nil {
-		return 0, "", "", fmt.Errorf("failed to parse synthetic-partition device name %s: %v", name, err)
+	// A saved name can outlive a discovery pass. Validate the syntax here.
+	// The allocatable map determines which pairs are available on this GPU.
+	parts := strings.Split(name, "-")
+	if len(parts) != 4 || parts[0] != "gpu" {
+		return 0, "", "", fmt.Errorf("invalid synthetic-partition device name %q", name)
 	}
-
-	// Parse the remaining parts after "gpu-<index>-"
-	prefix := fmt.Sprintf("gpu-%d-", gpuIndex)
-	remainder := name[len(prefix):]
-
-	// Valid patterns: "spx-nps1", "dpx-nps2", "cpx-nps1", "cpx-nps4"
-	for _, cfg := range consts.ValidPartitionConfigs {
-		expected := fmt.Sprintf("%s-%s", cfg.Compute, cfg.Memory)
-		if remainder == expected {
-			return gpuIndex, cfg.Compute, cfg.Memory, nil
-		}
+	idx, err := strconv.Atoi(parts[1])
+	if err != nil || idx < 0 || strconv.Itoa(idx) != parts[1] {
+		return 0, "", "", fmt.Errorf("invalid GPU index in %q", name)
 	}
-
-	return 0, "", "", fmt.Errorf("unrecognized synthetic-partition device name: %s", name)
+	switch parts[2] {
+	case consts.ComputePartitionSPX, consts.ComputePartitionDPX, consts.ComputePartitionTPX, consts.ComputePartitionQPX, consts.ComputePartitionCPX:
+	default:
+		return 0, "", "", fmt.Errorf("unknown compute mode in %q", name)
+	}
+	switch parts[3] {
+	case consts.MemoryPartitionNPS1, consts.MemoryPartitionNPS2, consts.MemoryPartitionNPS4, consts.MemoryPartitionNPS8:
+	default:
+		return 0, "", "", fmt.Errorf("unknown memory mode in %q", name)
+	}
+	return idx, parts[2], parts[3], nil
 }

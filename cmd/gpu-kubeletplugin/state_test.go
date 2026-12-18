@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
@@ -872,4 +873,193 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+func TestUnprepareAfterRestartWithMissingPartitionProfile(t *testing.T) {
+	const pci, name, uid = "0000:05:00.0", "gpu-0-cpx-nps1", "claim-a"
+	require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=true"))
+	t.Cleanup(func() { require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=false")) })
+	stubGPUs(t, map[string]map[string]interface{}{pci: profileGPU(pci)})
+	stubProfiles(t, map[int][]consts.PartitionConfig{0: {{Compute: "spx", Memory: "nps1", PartitionCount: 1}}})
+
+	config := &Config{flags: &Flags{nodeName: "node", cdiRoot: t.TempDir(), kubeletPluginsDirectoryPath: t.TempDir()}}
+	cm, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	require.NoError(t, err)
+	cp := newCheckpoint()
+	cp.V1.ActiveMemoryMode = "nps1"
+	cp.V1.GPUComputeModes = map[int]string{0: "cpx"}
+	cp.V1.AssignedSlots = map[int]map[string]int{0: {}}
+	for i, share := range testShares(uid, name, name) {
+		cp.V1.PreparedClaims[uid] = append(cp.V1.PreparedClaims[uid], &PreparedDevice{
+			Device: drapbv1.Device{DeviceName: name}, ShareKey: share.ShareKey, PartitionSlot: &i,
+		})
+		cp.V1.AssignedSlots[0][share.ShareKey] = i
+	}
+	require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+
+	state, err := NewDeviceState(config)
+	require.NoError(t, err)
+	require.NotContains(t, state.allocatable, name)
+	require.Equal(t, 2, state.partitionState.totalAllocCount)
+	require.NoError(t, state.Unprepare(uid))
+	require.Zero(t, state.partitionState.totalAllocCount)
+	require.Empty(t, state.partitionState.gpuAllocCounts)
+	saved := readCheckpoint(t, state).V1
+	require.Empty(t, saved.PreparedClaims)
+	require.Empty(t, saved.AssignedSlots)
+	require.Empty(t, saved.GPUComputeModes)
+	require.Empty(t, saved.ActiveMemoryMode)
+}
+
+func TestStartupDiscoveryDuringReload(t *testing.T) {
+	const a, b = "0000:05:00.0", "0000:06:00.0"
+	require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=true"))
+	t.Cleanup(func() { require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=false")) })
+	for _, scenario := range []string{"SMI unavailable", "no GPUs", "missing reserved GPU", "no marker", "expired marker"} {
+		t.Run(scenario, func(t *testing.T) {
+			config := &Config{flags: &Flags{nodeName: "node", cdiRoot: t.TempDir(), kubeletPluginsDirectoryPath: t.TempDir()}}
+			cm, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+			require.NoError(t, err)
+			cp := newCheckpoint()
+			if scenario != "no marker" {
+				triggered := time.Now().Add(-kmmReloadDeadline + 12*time.Second)
+				if scenario == "expired marker" {
+					triggered = time.Now().Add(-kmmReloadDeadline)
+				}
+				cp.V1.MemoryReload = &MemoryReloadMarker{Mode: "nps1", TriggeredAtUnix: triggered.Unix()}
+				cp.V1.GPUComputeModes = map[int]string{0: "cpx"}
+				cp.V1.AssignedSlots = map[int]map[string]int{0: {"claim/share": 0}}
+				if scenario == "missing reserved GPU" {
+					cp.V1.GPUPCIAddresses = map[int]string{0: a, 1: b}
+				}
+				require.NoError(t, cm.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+			}
+
+			gpus := map[string]map[string]interface{}{a: profileGPU(a), b: profileGPU(b)}
+			stubGPUs(t, gpus)
+			stubProfiles(t, map[int][]consts.PartitionConfig{0: mi350PProfiles, 1: mi350PProfiles})
+			// The first snapshot is taken while the module is being loaded.
+			readyGPUs, readyProfiles := getAMDGPUs, initPartitionConfigs
+			getAMDGPUs = func() map[string]map[string]interface{} {
+				getAMDGPUs = readyGPUs
+				switch scenario {
+				case "no GPUs":
+					return nil
+				case "missing reserved GPU":
+					return map[string]map[string]interface{}{b: gpus[b]}
+				default:
+					return gpus
+				}
+			}
+			initPartitionConfigs = func(addresses map[int]string) (map[int][]consts.PartitionConfig, error) {
+				initPartitionConfigs = readyProfiles
+				switch len(addresses) {
+				case 1:
+					// b was GPU 1 before a disappeared during the reload.
+					require.Equal(t, map[int]string{1: b}, addresses)
+					return map[int][]consts.PartitionConfig{1: mi350PProfiles}, nil
+				default:
+					return nil, errors.New("SMI unavailable")
+				}
+			}
+			state, err := NewDeviceState(config)
+			if scenario == "no marker" || scenario == "expired marker" {
+				require.ErrorContains(t, err, "SMI unavailable")
+				if scenario == "expired marker" {
+					saved := newCheckpoint()
+					require.NoError(t, cm.GetCheckpoint(DriverPluginCheckpointFile, saved))
+					require.Nil(t, saved.V1.MemoryReload)
+					require.Equal(t, cp.V1.AssignedSlots, saved.V1.AssignedSlots)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, state.allocatable, "gpu-1-cpx-nps1")
+			require.Equal(t, cp.V1.MemoryReload, state.partitionState.GetMemoryReloadMarker())
+			require.True(t, state.partitionState.HasReservation("claim"))
+		})
+	}
+}
+
+func TestExpiredReloadPreservesDeviceNamesAndReservations(t *testing.T) {
+	const a, b, added = "0000:05:00.0", "0000:06:00.0", "0000:03:00.0"
+	const first, second = "gpu-0-cpx-nps1", "gpu-1-cpx-nps1"
+	require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=true"))
+	t.Cleanup(func() { require.NoError(t, featuregates.FeatureGates().Set("AutoPartition=false")) })
+	gpus := map[string]map[string]interface{}{a: profileGPU(a), b: profileGPU(b)}
+	stubGPUs(t, gpus)
+	origProfiles := initPartitionConfigs
+	t.Cleanup(func() { initPartitionConfigs = origProfiles })
+	initPartitionConfigs = func(addresses map[int]string) (map[int][]consts.PartitionConfig, error) {
+		require.NotEmpty(t, addresses, "AMD SMI cannot initialize without physical GPUs")
+		profiles := make(map[int][]consts.PartitionConfig)
+		for idx := range addresses {
+			profiles[idx] = mi350PProfiles
+		}
+		return profiles, nil
+	}
+
+	config := &Config{flags: &Flags{nodeName: "node", cdiRoot: t.TempDir(), kubeletPluginsDirectoryPath: t.TempDir()}}
+	state, err := NewDeviceState(config)
+	require.NoError(t, err)
+	_, err = state.partitionState.ReserveClaim("claim-a", testShares("claim-a", first))
+	require.NoError(t, err)
+	_, err = state.partitionState.ReserveClaim("claim-b", testShares("claim-b", second))
+	require.NoError(t, err)
+	state.partitionState.memoryReload = &MemoryReloadMarker{Mode: "nps1", TriggeredAtUnix: time.Now().Add(-kmmReloadDeadline).Unix()}
+	cp := readCheckpoint(t, state)
+	state.savePartitionCheckpoint(cp)
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+	require.Equal(t, map[int]string{0: a, 1: b}, readCheckpoint(t, state).V1.GPUPCIAddresses)
+
+	// The first GPU is still missing after the deadline, and a new GPU sorts
+	// ahead of both original addresses. The new GPU must get its own index.
+	delete(gpus, a)
+	gpus[added] = profileGPU(added)
+	state, err = NewDeviceState(config)
+	require.NoError(t, err)
+	require.Nil(t, state.partitionState.GetMemoryReloadMarker())
+	saved := readCheckpoint(t, state).V1
+	require.Nil(t, saved.MemoryReload)
+	require.Equal(t, cp.V1.AssignedSlots, saved.AssignedSlots)
+	require.NotContains(t, state.allocatable, first)
+	require.Equal(t, b, state.allocatable[second].SyntheticPartition.PCIAddress)
+	require.Equal(t, added, state.allocatable["gpu-2-cpx-nps1"].SyntheticPartition.PCIAddress)
+
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: "claim-a"},
+		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+			Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu", Driver: consts.DriverName, Pool: "node", Device: first},
+			}},
+		}},
+	}
+	_, err = state.Prepare(claim)
+	require.ErrorContains(t, err, a)
+	require.True(t, state.partitionState.HasReservation("claim-a"))
+	seedPreparedClaim(t, state, "claim-a", "node", first)
+	_, err = state.Prepare(claim)
+	require.ErrorContains(t, err, a)
+
+	// Saving an unrelated Unprepare must retain a's binding for another restart.
+	require.NoError(t, state.Unprepare("claim-b"))
+	require.Equal(t, a, readCheckpoint(t, state).V1.GPUPCIAddresses[0])
+	// An expired reload may also leave every GPU unavailable to AMD SMI.
+	delete(gpus, b)
+	delete(gpus, added)
+	cp = readCheckpoint(t, state)
+	cp.V1.MemoryReload = &MemoryReloadMarker{Mode: "nps1", TriggeredAtUnix: time.Now().Add(-kmmReloadDeadline).Unix()}
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+	state, err = NewDeviceState(config)
+	require.NoError(t, err)
+	require.Empty(t, state.partitionState.gpuPCIAddresses)
+	require.Nil(t, readCheckpoint(t, state).V1.MemoryReload)
+
+	gpus[a] = profileGPU(a)
+	state, err = NewDeviceState(config)
+	require.NoError(t, err)
+	require.Equal(t, a, state.allocatable[first].SyntheticPartition.PCIAddress)
+	require.True(t, state.partitionState.HasReservation("claim-a"))
+	require.NoError(t, state.Unprepare("claim-a"))
+	require.Empty(t, readCheckpoint(t, state).V1.GPUPCIAddresses)
 }
