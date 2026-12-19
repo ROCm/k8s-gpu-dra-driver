@@ -227,10 +227,13 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 		computePartitionType, memoryPartitionType := "", ""
 		var numaNode int
 
-		// Read the compute partition
+		// Only a missing control confirms a non-partitionable GPU. A read
+		// failure during reload must not be mistaken for lack of support.
+		computeModeMissing := false
 		if data, err := os.ReadFile(computePartitionFile); err == nil {
 			computePartitionType = strings.ToLower(strings.TrimSpace(string(data)))
 		} else {
+			computeModeMissing = os.IsNotExist(err)
 			klog.Warningf("Failed to read 'current_compute_partition' file at %s: %s", computePartitionFile, err)
 		}
 
@@ -288,6 +291,7 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 			"pciAddr":              pciAddr,
 			"driverVersion":        globalDriverVersion,
 			"computePartitionType": computePartitionType,
+			"computeModeMissing":   computeModeMissing,
 			"memoryPartitionType":  memoryPartitionType,
 			"numaNode":             numaNode,
 			"nodeId":               nodeId,
@@ -296,7 +300,6 @@ func GetAMDGPUs() map[string]map[string]interface{} {
 
 		// Add SIMD and CU information from topology if available
 		if info, exists := topologyInfo[renderD]; exists {
-			deviceInfo["numXCC"] = info.GPUXCCCount
 			deviceInfo["simdCount"] = info.SimdCount
 			deviceInfo["simdPerCU"] = info.SimdPerCU
 			deviceInfo["cuCount"] = info.CUCount
@@ -422,7 +425,7 @@ func ParseTopologyProperties(path string, re *regexp.Regexp) (int64, error) {
 		return 0, e
 	}
 
-	e = errors.New("Topology property not found.  Regex: " + re.String())
+	e = fmt.Errorf("topology property not found: %s", re)
 	v := int64(0)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -488,12 +491,10 @@ type TopologyInfo struct {
 	SimdCount      int    // Number of SIMD units
 	SimdPerCU      int    // SIMD units per compute unit
 	CUCount        int    // Computed: SimdCount / SimdPerCU
-	GPUXCCCount    int    // Total XCCs across all KFD nodes of this physical GPU
 	VramBytes      uint64 // VRAM size in bytes
 }
 
 var topoDrmRenderMinorRe = regexp.MustCompile(`drm_render_minor\s(\d+)`)
-var topoNumXCCRe = regexp.MustCompile(`^num_xcc\s+(\d+)$`)
 var topoSimdCountRe = regexp.MustCompile(`simd_count\s(\d+)`)
 var topoSimdPerCuRe = regexp.MustCompile(`simd_per_cu\s(\d+)`)
 var topoSizeInBytesRe = regexp.MustCompile(`size_in_bytes\s(\d+)`)
@@ -509,7 +510,6 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 	}
 
 	topologyInfoMap := make(map[int]*TopologyInfo)
-	xccByGPU := make(map[string]int)
 	var nodeFiles []string
 	var err error
 
@@ -549,12 +549,6 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		dev := (locationId >> 3) & 0x1f
 		bus := (locationId >> 8) & 0xff
 		devID := fmt.Sprintf("%04x:%02x:%02x:0", domain, bus, dev)
-
-		// CPX exposes one partition per XCC. KFD reports num_xcc per
-		// active partition, so group sibling nodes by their physical GPU.
-		if n, err := ParseTopologyProperties(nodeFile, topoNumXCCRe); err == nil {
-			xccByGPU[devID] += int(n)
-		}
 
 		// Extract node ID from file path
 		nodeIndex := filepath.Base(filepath.Dir(nodeFile))
@@ -608,8 +602,5 @@ func GetTopologyInfo(topoRootParam ...string) map[int]*TopologyInfo {
 		}
 	}
 
-	for _, info := range topologyInfoMap {
-		info.GPUXCCCount = xccByGPU[info.UniqueID]
-	}
 	return topologyInfoMap
 }

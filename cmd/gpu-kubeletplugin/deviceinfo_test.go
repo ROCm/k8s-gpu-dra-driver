@@ -224,6 +224,11 @@ func TestParseSyntheticPartitionDeviceName(t *testing.T) {
 			wantCompute: consts.ComputePartitionCPX,
 			wantMemory:  consts.MemoryPartitionNPS4,
 		},
+		{name: "dynamic pair", deviceName: "gpu-3-qpx-nps4", wantIndex: 3, wantCompute: "qpx", wantMemory: "nps4"},
+		{name: "NPS2 CPX", deviceName: "gpu-0-cpx-nps2", wantCompute: "cpx", wantMemory: "nps2"},
+		{name: "negative index", deviceName: "gpu--1-cpx-nps2", wantErr: true},
+		{name: "invalid compute", deviceName: "gpu-0-xxx-nps1", wantErr: true},
+		{name: "trailing data", deviceName: "gpu-0-cpx-nps1-more", wantErr: true},
 		{
 			name:       "invalid prefix",
 			deviceName: "not-a-gpu-0-cpx-nps4",
@@ -244,8 +249,8 @@ func TestParseSyntheticPartitionDeviceName(t *testing.T) {
 			wantMemory:  consts.MemoryPartitionNPS1,
 		},
 		{
-			name:       "unrecognized partition combination",
-			deviceName: "gpu-0-dpx-nps4",
+			name:       "unknown memory mode",
+			deviceName: "gpu-0-dpx-nps3",
 			wantErr:    true,
 		},
 		{
@@ -858,83 +863,11 @@ func TestAmdPartitionInfo_GetDevice_TypeAttribute(t *testing.T) {
 	}
 }
 
-// ---- Tests for compatibility matrix (ValidPartitionConfigs) ----
-
-func TestValidPartitionConfigs_AllHavePositivePartitionCount(t *testing.T) {
-	for _, cfg := range consts.ValidPartitionConfigs {
-		if cfg.PartitionCount <= 0 {
-			t.Errorf("config {%s, %s} has non-positive PartitionCount=%d",
-				cfg.Compute, cfg.Memory, cfg.PartitionCount)
-		}
-	}
-}
-
-func TestValidPartitionConfigs_PartitionCounts(t *testing.T) {
-	expectedCounts := map[string]int{
-		consts.ComputePartitionSPX: 1,
-		consts.ComputePartitionDPX: 2,
-		consts.ComputePartitionQPX: 4,
-		consts.ComputePartitionCPX: 8,
-	}
-
-	for _, cfg := range consts.ValidPartitionConfigs {
-		expectedCount, ok := expectedCounts[cfg.Compute]
-		if !ok {
-			t.Errorf("unexpected compute partition mode %q", cfg.Compute)
-			continue
-		}
-		if cfg.PartitionCount != expectedCount {
-			t.Errorf("config {%s, %s}: expected PartitionCount=%d, got %d",
-				cfg.Compute, cfg.Memory, expectedCount, cfg.PartitionCount)
-		}
-	}
-}
-
-func TestValidPartitionConfigs_NoDuplicates(t *testing.T) {
+// TestPartitionProfiles_CanonicalNamesAreUnique verifies that all SyntheticPartitionDevices
+// generated from test profiles for a given GPU index have unique canonical names.
+func TestPartitionProfiles_CanonicalNamesAreUnique(t *testing.T) {
 	seen := make(map[string]bool)
-	for _, cfg := range consts.ValidPartitionConfigs {
-		key := cfg.Compute + "+" + cfg.Memory
-		if seen[key] {
-			t.Errorf("duplicate partition config: {%s, %s}", cfg.Compute, cfg.Memory)
-		}
-		seen[key] = true
-	}
-}
-
-func TestValidPartitionConfigs_KnownCombinations(t *testing.T) {
-	// Verify that only the documented valid combinations are present.
-	// The compatibility matrix should include: spx+nps1, dpx+nps1, dpx+nps2, qpx+nps1, cpx+nps1, cpx+nps4
-	type combo struct {
-		compute string
-		memory  string
-	}
-	expected := map[combo]bool{
-		{consts.ComputePartitionSPX, consts.MemoryPartitionNPS1}: true,
-		{consts.ComputePartitionDPX, consts.MemoryPartitionNPS1}: true,
-		{consts.ComputePartitionDPX, consts.MemoryPartitionNPS2}: true,
-		{consts.ComputePartitionQPX, consts.MemoryPartitionNPS1}: true,
-		{consts.ComputePartitionCPX, consts.MemoryPartitionNPS1}: true,
-		{consts.ComputePartitionCPX, consts.MemoryPartitionNPS4}: true,
-	}
-
-	for _, cfg := range consts.ValidPartitionConfigs {
-		k := combo{cfg.Compute, cfg.Memory}
-		if !expected[k] {
-			t.Errorf("unexpected partition config in ValidPartitionConfigs: {%s, %s}", cfg.Compute, cfg.Memory)
-		}
-	}
-
-	if len(consts.ValidPartitionConfigs) != len(expected) {
-		t.Errorf("expected %d valid partition configs, got %d",
-			len(expected), len(consts.ValidPartitionConfigs))
-	}
-}
-
-// TestValidPartitionConfigs_CanonicalNamesAreUnique verifies that all SyntheticPartitionDevices
-// generated from ValidPartitionConfigs for a given GPU index have unique canonical names.
-func TestValidPartitionConfigs_CanonicalNamesAreUnique(t *testing.T) {
-	seen := make(map[string]bool)
-	for _, cfg := range consts.ValidPartitionConfigs {
+	for _, cfg := range mi350XProfiles {
 		sp := &SyntheticPartitionDevice{
 			GPUIndex:         0,
 			ComputePartition: cfg.Compute,
@@ -948,11 +881,11 @@ func TestValidPartitionConfigs_CanonicalNamesAreUnique(t *testing.T) {
 	}
 }
 
-// TestValidPartitionConfigs_ParseRoundTrip verifies that canonical names generated from
-// ValidPartitionConfigs can be successfully parsed back by parseSyntheticPartitionDeviceName.
-func TestValidPartitionConfigs_ParseRoundTrip(t *testing.T) {
+// TestPartitionProfiles_ParseRoundTrip verifies that canonical names generated from
+// test profiles can be successfully parsed back by parseSyntheticPartitionDeviceName.
+func TestPartitionProfiles_ParseRoundTrip(t *testing.T) {
 	const gpuIndex = 2
-	for _, cfg := range consts.ValidPartitionConfigs {
+	for _, cfg := range mi350XProfiles {
 		sp := &SyntheticPartitionDevice{
 			GPUIndex:         gpuIndex,
 			ComputePartition: cfg.Compute,
@@ -1061,74 +994,12 @@ func TestIsCompatibleMemoryMode(t *testing.T) {
 	}
 }
 
-// ---- Tests for enumerateAllPossibleDevices (synthetic partition virtual device count) ----
-
-// TestEnumerateSyntheticPartitions_VirtualDeviceCount verifies that for each partitionable
-// GPU, exactly len(consts.ValidPartitionConfigs) virtual devices are generated.
-// This test uses the allocatable map directly rather than calling the real function
-// (which depends on CGo amdgpu.GetAMDGPUs), by constructing synthetic devices directly.
-func TestEnumerateSyntheticPartitions_VirtualDeviceCount(t *testing.T) {
-	// Simulate what enumerateAllPossibleDevices does for 2 MI300X GPUs
-	const numGPUs = 2
-	totalMemoryPerGPU := uint64(192 * 1024 * 1024 * 1024)
-	const computeUnitsPerGPU = 304
-	const simdUnitsPerGPU = 1216
-
-	allocatable := make(AllocatableDevices)
-
-	for gpuIndex := 0; gpuIndex < numGPUs; gpuIndex++ {
-		for _, cfg := range consts.ValidPartitionConfigs {
-			sp := &SyntheticPartitionDevice{
-				GPUIndex:         gpuIndex,
-				ComputePartition: cfg.Compute,
-				MemoryPartition:  cfg.Memory,
-				PartitionCount:   cfg.PartitionCount,
-				PCIAddress:       "0000:19:00.0",
-				ProductName:      "AMD_Instinct_MI300X",
-				DeviceID:         "0x740f",
-				DriverVersion:    "6.8.5",
-				MemoryBytes:      totalMemoryPerGPU / uint64(cfg.PartitionCount),
-				ComputeUnits:     computeUnitsPerGPU / cfg.PartitionCount,
-				SimdUnits:        simdUnitsPerGPU / cfg.PartitionCount,
-				NumaNode:         0,
-			}
-			ad := &AllocatableDevice{SyntheticPartition: sp}
-			allocatable[ad.CanonicalName()] = ad
-		}
-	}
-
-	// Total devices = numGPUs * len(ValidPartitionConfigs)
-	expectedTotal := numGPUs * len(consts.ValidPartitionConfigs)
-	if len(allocatable) != expectedTotal {
-		t.Errorf("expected %d virtual devices for %d GPUs, got %d", expectedTotal, numGPUs, len(allocatable))
-	}
-
-	// Verify memory and compute are properly divided per partition count
-	for _, ad := range allocatable {
-		sp := ad.SyntheticPartition
-		if sp == nil {
-			t.Errorf("expected SyntheticPartition device, got nil")
-			continue
-		}
-		expectedMem := totalMemoryPerGPU / uint64(sp.PartitionCount)
-		if sp.MemoryBytes != expectedMem {
-			t.Errorf("device %s: expected MemoryBytes=%d (totalMem/count), got %d",
-				sp.CanonicalName(), expectedMem, sp.MemoryBytes)
-		}
-		expectedCU := computeUnitsPerGPU / sp.PartitionCount
-		if sp.ComputeUnits != expectedCU {
-			t.Errorf("device %s: expected ComputeUnits=%d, got %d",
-				sp.CanonicalName(), expectedCU, sp.ComputeUnits)
-		}
-	}
-}
-
 // TestEnumerateSyntheticPartitions_DeviceNamesMatchCanonical verifies that all
 // virtual device canonical names follow the "gpu-<index>-<compute>-<memory>" pattern
 // and can be parsed back correctly.
 func TestEnumerateSyntheticPartitions_DeviceNamesMatchCanonical(t *testing.T) {
 	const gpuIndex = 0
-	for _, cfg := range consts.ValidPartitionConfigs {
+	for _, cfg := range mi350XProfiles {
 		sp := &SyntheticPartitionDevice{
 			GPUIndex:         gpuIndex,
 			ComputePartition: cfg.Compute,
