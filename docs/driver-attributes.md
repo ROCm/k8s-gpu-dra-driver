@@ -339,12 +339,22 @@ partition configuration can be active per GPU at a time.
 
 ### Memory partition taints
 
-When the first partition allocation on a node sets the memory mode (e.g.,
-`nps4`), all virtual partition devices with a different memory mode receive a
-`NoExecute` taint with key `gpu.amd.com/memory-partition-conflict`. This
-prevents the scheduler from allocating incompatible memory modes. When all
-partition allocations are released, taints are removed and any memory mode
-becomes available again.
+A node uses one GPU memory partition mode at a time. The first partition
+allocation sets the mode for all GPUs on the node. The driver applies a
+`NoExecute` taint with key `gpu.amd.com/memory-partition-conflict` to virtual
+partition devices that require a different memory mode. A Pod already running
+in the active mode keeps running when a conflicting claim arrives. The driver
+removes the taints when the last partition allocation on the node is released.
+
+For example, suppose two Pods request `cpx-nps4` and `spx-nps1` at the same
+time. If the scheduler places them on different nodes, both can run. If it
+places both on the same node before the taints are visible, whichever claim
+the driver reserves first sets the memory mode and its Pod can run. Kubernetes
+evicts the other Pod with the event reason `DeviceTaintManagerEviction`.
+
+Kubernetes deletes an evicted bare Pod, even if another node is available.
+Use a Job or Deployment if the workload needs a controller to create a
+replacement Pod.
 
 ### Enabling auto-partition via Helm
 
