@@ -25,7 +25,7 @@
 # binaries' main.version, and the Helm chart version/appVersion (CHART_VERSION).
 # Override per build: make PROJECT_VERSION=vX.Y.Z build helm
 # Keep it at the latest released version; bump it when a release is cut.
-: ${PROJECT_VERSION:=v1.0.1}
+: ${PROJECT_VERSION:=v1.1.0}
 : ${VENDOR:=amd.com}
 : ${APIS:=gpu/v1alpha1}
 
