@@ -2,6 +2,17 @@ apiVersion: v1
 entries:
   k8s-gpu-dra-driver:
   - apiVersion: v2
+    appVersion: v1.1.0
+    created: "2026-12-23T04:10:32.673686368Z"
+    description: A Dynamic Resource Allocation (DRA) resource driver for AMD GPU
+    digest: a692a1c99545fd70b3268f6ffefc39ebd25766cae3e539836b8b5a59848fac2a
+    kubeVersion: '>=1.32.0-0'
+    name: k8s-gpu-dra-driver
+    type: application
+    urls:
+    - https://rocm.github.io/k8s-gpu-dra-driver/charts/k8s-gpu-dra-driver-v1.1.0.tgz
+    version: v1.1.0
+  - apiVersion: v2
     appVersion: v1.0.1
     created: "2026-07-21T21:19:19.92881532Z"
     description: A Dynamic Resource Allocation (DRA) resource driver for AMD GPU
@@ -23,4 +34,4 @@ entries:
     urls:
     - https://rocm.github.io/k8s-gpu-dra-driver/charts/k8s-gpu-dra-driver-v1.0.0.tgz
     version: v1.0.0
-generated: "2026-07-21T21:19:19.927702418Z"
+generated: "2026-12-23T04:10:32.672780952Z"
