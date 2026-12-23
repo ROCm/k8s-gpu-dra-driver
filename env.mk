@@ -17,7 +17,7 @@
 # =====================================================================
 DRIVER_NAME ?= k8s-gpu-dra-driver
 MODULE ?= github.com/ROCm/${DRIVER_NAME}
-PROJECT_VERSION ?= v1.0.1
+PROJECT_VERSION ?= v1.1.0
 VENDOR ?= amd.com
 APIS ?= gpu/v1alpha1
 GOLANG_VERSION ?= 1.27.3
