@@ -1,0 +1,2 @@
+images:
+  - target: docker.io/rocm/k8s-gpu-dra-driver:v1.1.0
