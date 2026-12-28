@@ -25,7 +25,7 @@
 # binaries' main.version, and the Helm chart version/appVersion (CHART_VERSION).
 # Override per build: make PROJECT_VERSION=vX.Y.Z build helm
 # Keep it at the latest released version; bump it when a release is cut.
-: ${PROJECT_VERSION:=v1.0.1}
+: ${PROJECT_VERSION:=v1.1.1}
 : ${VENDOR:=amd.com}
 : ${APIS:=gpu/v1alpha1}
 
@@ -35,7 +35,7 @@
 
 # AMD SMI (theRock) — prebuilt libamd_smi is vendored under third_party/amd_smi.
 # Refresh with `make rocm-tarball-fetch` after bumping this URL (see scripts/update-amdsmi.sh).
-: ${ROCM_TARBALL_URL:=https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz}
+: ${ROCM_TARBALL_URL:=https://rc.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.3.0rc1.tar.gz}
 
 # Container/image defaults
 : ${DRIVER_IMAGE_REGISTRY:=docker.io/rocm}
