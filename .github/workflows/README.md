@@ -49,8 +49,6 @@ Images go to `docker.io/amdpsdo/k8s-gpu-dra-driver:<version>-<suffix>` and `dock
 
 Builds against a ROCm release candidate or GA tarball. A `rocm_version` ending in `rcN` resolves to `rc.repo.amd.com`; a bare `X.Y.Z` resolves to `stable.repo.amd.com`.
 
-For DRA v1.0.1 the watch job is pinned to ROCm `10.2.0` stable rather than tracking RCs.
-
 | Job | What it does |
 |-----|-------------|
 | **Watch** | Scheduled runs only, on `main`. Finds the newest `release-vX.Y.Z` branch, reads `PROJECT_VERSION` and `ROCM_TARBALL_URL` from that branch's `env.sh`, derives the ROCm release line from the pinned tarball name, then dispatches this workflow for the newest `rcN` on that line. Exits quietly when no RC has been published yet. |
