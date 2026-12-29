@@ -107,15 +107,19 @@ func (cdi *CDIHandler) CreateCommonSpecFile() error {
 // shares of the same synthetic-partition device, which would otherwise produce
 // duplicate CDI device names within a single spec. Appending the partition slot
 // keeps them distinct and names the physical partition the container receives.
-// Devices without a slot (regular GPUs, VFIO) keep the original two-part name.
+// Shares of a full GPU append their share ID for the same reason. Other devices
+// (regular GPUs held alone, VFIO) keep the original two-part name.
 //
 // CreateClaimSpecFile and GetClaimDevices must agree on this name, so both go
 // through here.
 func cdiDeviceName(claimUID string, device *PreparedDevice) string {
-	if device.PartitionSlot == nil {
-		return fmt.Sprintf("%s-%s", claimUID, device.DeviceName)
+	switch {
+	case device.PartitionSlot != nil:
+		return fmt.Sprintf("%s-%s-slot%d", claimUID, device.DeviceName, *device.PartitionSlot)
+	case device.GPUShareID != "":
+		return fmt.Sprintf("%s-%s-%s", claimUID, device.DeviceName, device.GPUShareID)
 	}
-	return fmt.Sprintf("%s-%s-slot%d", claimUID, device.DeviceName, *device.PartitionSlot)
+	return fmt.Sprintf("%s-%s", claimUID, device.DeviceName)
 }
 
 func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, devices PreparedDevices) error {
