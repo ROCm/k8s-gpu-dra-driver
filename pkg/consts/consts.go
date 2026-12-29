@@ -55,6 +55,7 @@ const (
 const (
 	ComputePartitionSPX = "spx"
 	ComputePartitionDPX = "dpx"
+	ComputePartitionTPX = "tpx"
 	ComputePartitionQPX = "qpx"
 	ComputePartitionCPX = "cpx"
 )
@@ -64,6 +65,7 @@ const (
 	MemoryPartitionNPS1 = "nps1"
 	MemoryPartitionNPS2 = "nps2"
 	MemoryPartitionNPS4 = "nps4"
+	MemoryPartitionNPS8 = "nps8"
 )
 
 // Default partition profile for non-partitioned GPUs
@@ -74,16 +76,6 @@ type PartitionConfig struct {
 	Compute        string
 	Memory         string
 	PartitionCount int
-}
-
-// ValidPartitionConfigs is the compatibility matrix of compute+memory combinations
-var ValidPartitionConfigs = []PartitionConfig{
-	{ComputePartitionSPX, MemoryPartitionNPS1, 1},
-	{ComputePartitionDPX, MemoryPartitionNPS1, 2},
-	{ComputePartitionDPX, MemoryPartitionNPS2, 2},
-	{ComputePartitionQPX, MemoryPartitionNPS1, 4},
-	{ComputePartitionCPX, MemoryPartitionNPS1, 8},
-	{ComputePartitionCPX, MemoryPartitionNPS4, 8},
 }
 
 // MemoryPartitionTaintKey is the taint key used for memory partition conflicts

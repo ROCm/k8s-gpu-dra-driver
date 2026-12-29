@@ -68,7 +68,7 @@ type driver struct {
 	partitionableGPUs        []int
 }
 
-func NewDriver(ctx context.Context, config *Config) (*driver, error) {
+func NewDriver(ctx context.Context, config *Config) (_ *driver, err error) {
 	d := &driver{
 		client:                   config.coreclient,
 		cancelCtx:                config.cancelMainCtx,
@@ -76,6 +76,15 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		nodeName:                 config.flags.nodeName,
 	}
 
+	// Auto-partition discovery initializes AMD SMI before it builds devices.
+	// Release the handles if startup fails before Shutdown can take ownership.
+	if d.enableSyntheticPartition {
+		defer func() {
+			if err != nil {
+				amdsmi.Shutdown()
+			}
+		}()
+	}
 	state, err := NewDeviceState(config)
 	if err != nil {
 		return nil, err
@@ -85,19 +94,6 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	// Copy partitionable GPU indices from partition state for counter set building
 	if state.partitionState != nil {
 		d.partitionableGPUs = state.partitionState.partitionableGPUs
-	}
-
-	// Initialize AMD SMI library for GPU partition operations. The discovered PCI
-	// addresses bind each GPU index to its processor handle, so partition calls
-	// target the same physical GPU that discovery and the sysfs fallbacks do.
-	if d.enableSyntheticPartition {
-		var gpuPCIAddresses map[int]string
-		if state.partitionState != nil {
-			gpuPCIAddresses = state.partitionState.gpuPCIAddresses
-		}
-		if err := amdsmi.Init(gpuPCIAddresses); err != nil {
-			return nil, fmt.Errorf("failed to initialize AMD SMI: %v", err)
-		}
 	}
 
 	opts := []kubeletplugin.Option{

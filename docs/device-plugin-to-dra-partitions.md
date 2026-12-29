@@ -58,6 +58,11 @@ the hardware yourself (and you must **not** run DCM on the same nodes; see the
 
 ## Example: `amd.com/cpx_nps4` → DRA ResourceClaim
 
+This example uses a CPX/NPS4 profile observed on MI300X. Check the target
+node's ResourceSlices with `kubectl get resourceslices -o yaml`. The MI350X
+and MI350P profiles support CPX with NPS1. If your workload can use NPS1,
+set the claim's `memoryPartition` selector to `"nps1"`.
+
 ### Before (device plugin)
 
 ```yaml
@@ -144,7 +149,7 @@ A ready-to-run example lives at
   request arises — the DRA claim above is the supported path.
 - **Requesting multiple partitions.** The `partitions` capacity on a device is
   consumable: several claims can share one partition configuration on the same GPU
-  up to the partition count (e.g. 8 for CPX). See
+  up to the count in the GPU’s profile (for example, four CPX shares on MI350P). See
   [Capacity values for auto-partition devices](driver-attributes.md#capacity-values-for-auto-partition-devices).
 
 ## See also

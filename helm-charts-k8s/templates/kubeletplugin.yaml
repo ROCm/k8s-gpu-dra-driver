@@ -62,6 +62,15 @@ spec:
           actually running.
         */}}
         {{- if (gt (int .Values.kubeletPlugin.containers.plugin.healthcheckPort) 0) }}
+        {{- if .Values.featureGates.AutoPartition }}
+        # Allow the 10-minute driver reload deadline plus time for registration.
+        startupProbe:
+          grpc:
+            port: {{ .Values.kubeletPlugin.containers.plugin.healthcheckPort }}
+            service: liveness
+          periodSeconds: 10
+          failureThreshold: 66
+        {{- end }}
         livenessProbe:
           grpc:
             port: {{ .Values.kubeletPlugin.containers.plugin.healthcheckPort }}
