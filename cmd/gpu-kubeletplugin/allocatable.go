@@ -18,6 +18,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 
@@ -78,8 +79,29 @@ func (d *AllocatableDevice) GetPCIAddress() string {
 		return d.AmdPartition.Parent.PCIAddress
 	case consts.VfioDeviceType:
 		return d.Vfio.PCIAddress
+	case consts.SyntheticPartitionDeviceType:
+		return d.SyntheticPartition.PCIAddress
 	}
 	return ""
+}
+
+// Identity names the hardware behind the device name, which follows enumeration
+// order and can change across a reboot: the PCI address and, for a GPU or
+// partition with a partition profile, that profile. A GPU converted to VFIO
+// keeps the identity of the GPU it was.
+func (d *AllocatableDevice) Identity() string {
+	profile := ""
+	switch d.Type() {
+	case consts.AmdGpuDeviceType:
+		profile = d.AmdGpu.PartitionProfile
+	case consts.AmdPartitionDeviceType:
+		profile = d.AmdPartition.PartitionProfile
+	case consts.VfioDeviceType:
+		if d.Vfio.convertedFrom != nil {
+			profile = d.Vfio.convertedFrom.PartitionProfile
+		}
+	}
+	return strings.TrimSpace(d.GetPCIAddress() + " " + profile)
 }
 
 // GetDevice returns the DRA Device representation for Kubernetes
