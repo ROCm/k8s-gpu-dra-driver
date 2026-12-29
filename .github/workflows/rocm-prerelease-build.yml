@@ -94,24 +94,18 @@ jobs:
             exit 1
           fi
 
-          # TEMPORARY (DRA v1.0.1): ship against ROCm 10.2.0 stable, not RCs.
-          ROCM_RC="10.2.0"
-          RC_CDN="https://stable.repo.amd.com/rocm/core/tarball"
-
+          # Nothing between "multiarch-" and the version, so the multiarch-tests-* tarballs never match
+          INDEX=$(curl -fsSL --retry 3 "${RC_CDN}/")
+          ESC="${ROCM_LINE//./\\.}"
+          ROCM_RC=$(printf '%s\n' "${INDEX}" \
+            | grep -oE "therock-dist-linux-multiarch-${ESC}rc[0-9]+\.tar\.gz" \
+            | sort -u \
+            | sed -E 's/^therock-dist-linux-multiarch-//; s/\.tar\.gz$//' \
+            | sed -E 's/.*rc([0-9]+)$/\1 &/' \
+            | sort -n | tail -1 | awk '{print $2}' || true)
           if [ -z "${ROCM_RC}" ]; then
-            # Nothing between "multiarch-" and the version, so the multiarch-tests-* tarballs never match
-            INDEX=$(curl -fsSL --retry 3 "${RC_CDN}/")
-            ESC="${ROCM_LINE//./\\.}"
-            ROCM_RC=$(printf '%s\n' "${INDEX}" \
-              | grep -oE "therock-dist-linux-multiarch-${ESC}rc[0-9]+\.tar\.gz" \
-              | sort -u \
-              | sed -E 's/^therock-dist-linux-multiarch-//; s/\.tar\.gz$//' \
-              | sed -E 's/.*rc([0-9]+)$/\1 &/' \
-              | sort -n | tail -1 | awk '{print $2}' || true)
-            if [ -z "${ROCM_RC}" ]; then
-              echo "::notice::No ${ROCM_LINE}rcN tarball published yet; nothing to build"
-              exit 0
-            fi
+            echo "::notice::No ${ROCM_LINE}rcN tarball published yet; nothing to build"
+            exit 0
           fi
 
           HTTP_CODE=$(curl -sSI -o /dev/null -w '%{http_code}' --retry 3 \

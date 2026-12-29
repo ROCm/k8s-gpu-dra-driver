@@ -5,7 +5,9 @@ metadata:
 
 ---
 ## [Beta] Request a single CPX-NPS4 compute partition via auto-partition mode.
-## The driver will dynamically set the GPU to CPX compute mode with NPS4 memory
+## Check the node's ResourceSlices for gpu-<index>-cpx-nps4 (observed on MI300X).
+## On MI350X and MI350P, use memoryPartition == "nps1" if the workload allows it.
+## The driver will dynamically set the GPU to CPX compute mode with the selected memory mode
 ## when the pod is scheduled. Requires featureGates.AutoPartition=true in Helm values
 ## and Kubernetes 1.36+.
 apiVersion: resource.k8s.io/v1

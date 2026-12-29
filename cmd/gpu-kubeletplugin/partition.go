@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdgpu"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/amdsmi"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/consts"
 	"github.com/ROCm/k8s-gpu-dra-driver/pkg/kmm"
@@ -41,7 +42,7 @@ import (
 // not yet converged to the requested mode. It is a retryable signal: the caller
 // must NOT roll back the reservation; kubelet re-drives Prepare and ApplyPartition
 // polls sysfs until convergence.
-var errReloadInProgress = errors.New("kmm driver reload in progress, memory partition not yet converged")
+var errReloadInProgress = errors.New("driver reload in progress, memory partition not yet converged")
 
 // IsReloadInProgress reports whether err indicates a KMM reload is still
 // converging (a retryable, no-rollback condition).
@@ -444,7 +445,7 @@ func (ps *PartitionState) ApplyPartition(deviceName string) error {
 			return err
 		}
 		// Converged (marker cleared): proceed to the compute partition below.
-	} else if !ps.memoryConvergedLocked(memoryMode) {
+	} else if len(ps.memoryMismatchesLocked(memoryMode)) > 0 {
 		// Stage the memory mode on every partitionable GPU that is not already
 		// there; it only takes effect after the driver reload.
 		klog.Infof("Setting memory partition mode %q on all partitionable GPUs via libamd_smi", memoryMode)
@@ -532,7 +533,8 @@ func (ps *PartitionState) pollMemoryReload(memoryMode string) error {
 	if !strings.EqualFold(ps.memoryReload.Mode, memoryMode) {
 		return fmt.Errorf("a driver reload for memory mode %q is already in progress; cannot apply %q", ps.memoryReload.Mode, memoryMode)
 	}
-	if ps.memoryConvergedLocked(memoryMode) {
+	mismatches := ps.memoryMismatchesLocked(memoryMode)
+	if len(mismatches) == 0 {
 		klog.Infof("Driver reload converged: all GPUs now in memory mode %q", memoryMode)
 		ps.memoryReload = nil
 		return nil
@@ -540,21 +542,26 @@ func (ps *PartitionState) pollMemoryReload(memoryMode string) error {
 	elapsed := time.Since(time.Unix(ps.memoryReload.TriggeredAtUnix, 0))
 	if elapsed > kmmReloadDeadline {
 		ps.memoryReload = nil
-		return fmt.Errorf("driver reload for memory mode %q did not converge within %v", memoryMode, kmmReloadDeadline)
+		return fmt.Errorf("driver reload for memory mode %q did not converge within %v, observed %s", memoryMode, kmmReloadDeadline, strings.Join(mismatches, ", "))
 	}
 	klog.Infof("Driver reload for memory mode %q still converging (%v elapsed), waiting for kubelet retry", memoryMode, elapsed.Round(time.Second))
-	return errReloadInProgress
+	return fmt.Errorf("%w: requested %q, observed %s", errReloadInProgress, memoryMode, strings.Join(mismatches, ", "))
 }
 
-// memoryConvergedLocked reports whether every partitionable GPU reads back the
-// given memory mode from sysfs. Callers must hold ps.mu.
-func (ps *PartitionState) memoryConvergedLocked(memoryMode string) bool {
+// memoryMismatchesLocked checks every partitionable GPU in index order so a
+// failed node-wide transition identifies each GPU that still needs attention.
+func (ps *PartitionState) memoryMismatchesLocked(memoryMode string) []string {
+	var mismatches []string
 	for _, gpuIdx := range ps.partitionableGPUs {
-		if !strings.EqualFold(ps.readCurrentMemoryPartition(gpuIdx), memoryMode) {
-			return false
+		actual := ps.readCurrentMemoryPartition(gpuIdx)
+		if !strings.EqualFold(actual, memoryMode) {
+			if actual == "" {
+				actual = "unreadable"
+			}
+			mismatches = append(mismatches, fmt.Sprintf("GPU %d (%s)=%s", gpuIdx, ps.gpuPCIAddresses[gpuIdx], actual))
 		}
 	}
-	return true
+	return mismatches
 }
 
 // GetMemoryReloadMarker returns a copy of the in-flight KMM reload marker (nil if
@@ -799,7 +806,7 @@ func (ps *PartitionState) writeComputePartitionViaSysfs(gpuIndex int, mode strin
 	if !ok {
 		return fmt.Errorf("no PCI address for GPU %d", gpuIndex)
 	}
-	path := filepath.Join("/sys/bus/pci/devices", pciAddr, "current_compute_partition")
+	path := filepath.Join(amdgpu.PCIDevicePath, pciAddr, "current_compute_partition")
 	if err := os.WriteFile(path, []byte(strings.ToUpper(mode)), 0644); err != nil {
 		return fmt.Errorf("sysfs write to %s failed: %v", path, err)
 	}
@@ -813,7 +820,7 @@ func (ps *PartitionState) writeMemoryPartitionViaSysfs(gpuIndex int, mode string
 	if !ok {
 		return fmt.Errorf("no PCI address for GPU %d", gpuIndex)
 	}
-	path := filepath.Join("/sys/bus/pci/devices", pciAddr, "current_memory_partition")
+	path := filepath.Join(amdgpu.PCIDevicePath, pciAddr, "current_memory_partition")
 	if err := os.WriteFile(path, []byte(strings.ToUpper(mode)), 0644); err != nil {
 		return fmt.Errorf("sysfs write to %s failed: %v", path, err)
 	}
@@ -827,7 +834,7 @@ func (ps *PartitionState) readCurrentComputePartition(gpuIndex int) string {
 	if !ok {
 		return ""
 	}
-	path := filepath.Join("/sys/bus/pci/devices", pciAddr, "current_compute_partition")
+	path := filepath.Join(amdgpu.PCIDevicePath, pciAddr, "current_compute_partition")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
@@ -841,7 +848,7 @@ func (ps *PartitionState) readCurrentMemoryPartition(gpuIndex int) string {
 	if !ok {
 		return ""
 	}
-	path := filepath.Join("/sys/bus/pci/devices", pciAddr, "current_memory_partition")
+	path := filepath.Join(amdgpu.PCIDevicePath, pciAddr, "current_memory_partition")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""

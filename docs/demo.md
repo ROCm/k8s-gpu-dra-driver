@@ -302,7 +302,11 @@ You should see two ResourceSlices per node: one with virtual devices
 (e.g., `gpu-0-spx-nps1`, `gpu-0-cpx-nps4`) and one with shared counter
 sets (e.g., `gpu-0-mutex`).
 
-**Request a CPX-NPS4 partition:**
+**Request a CPX-NPS4 partition on MI300X**
+
+Check for a `gpu-<index>-cpx-nps4` device in the ResourceSlice before applying
+the example. On MI350X and MI350P, look for `gpu-<index>-cpx-nps1` and change
+the claim's `memoryPartition` selector to `"nps1"` if that mode suits your workload.
 
 ```bash
 kubectl apply -f example/auto-partition-cpx-nps4.yaml
@@ -312,7 +316,7 @@ kubectl get pods -n gpu-test
 ```
 
 Expect the claim to be `allocated,reserved` and the pod Running. The driver
-logs will show the GPU being partitioned to CPX mode with NPS4 memory.
+logs will show the GPU being partitioned to CPX mode with the selected memory mode.
 
 **Request a full GPU (SPX):**
 
