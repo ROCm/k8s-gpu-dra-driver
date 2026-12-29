@@ -93,6 +93,11 @@ type PreparedDevice struct {
 	// Identity is the device the name referred to when it was prepared (see
 	// AllocatableDevice.Identity).
 	Identity string `json:"identity,omitempty"`
+
+	// GPUShareID is the allocation's ShareID when it holds part of a shared full
+	// GPU's memory (see isGPUShare), and empty when it holds the device alone.
+	// Persisted so a later claim can tell a share from exclusive use.
+	GPUShareID string `json:"gpuShareID,omitempty"`
 }
 
 func (pds PreparedDevices) GetDevices() []*drapbv1.Device {
@@ -276,7 +281,7 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) (_ []*drapbv1.De
 		klog.Infof("Claim %s was prepared before the node rebooted; preparing it again", claimUID)
 	}
 
-	if err := validateNoOverlappingPreparedDevices(claim, preparedClaims); err != nil {
+	if err := s.validateNoOverlappingPreparedDevices(claim, preparedClaims); err != nil {
 		return nil, err
 	}
 
@@ -470,19 +475,27 @@ func (s *DeviceState) restoreClaimSpecFile(claimUID string, devices PreparedDevi
 // allocate one, but it can: e.g. a force-deleted pod frees its claim in the API
 // while its container still runs on the node.
 //
-// Results carrying a ShareID are shares of a multi-allocatable device; those
-// are kept apart by partition slot accounting instead (see ReservePartition).
-func validateNoOverlappingPreparedDevices(claim *resourceapi.ResourceClaim, preparedClaims PreparedClaims) error {
+// Shares of synthetic-partition devices are kept apart by partition slot
+// accounting instead (see ReservePartition). A share of a full GPU (see
+// isGPUShare) may sit beside other shares of that GPU, but not beside a claim
+// that holds the GPU alone.
+func (s *DeviceState) validateNoOverlappingPreparedDevices(claim *resourceapi.ResourceClaim, preparedClaims PreparedClaims) error {
 	if claim.Status.Allocation == nil {
 		return nil
 	}
 	type poolDevice struct{ pool, device string }
-	requested := make(map[poolDevice]struct{})
+	// The value is true when every result for the device is a full-GPU share.
+	requested := make(map[poolDevice]bool)
 	for _, result := range claim.Status.Allocation.Devices.Results {
-		if result.Driver != consts.DriverName || result.ShareID != nil {
+		if result.Driver != consts.DriverName {
 			continue
 		}
-		requested[poolDevice{result.Pool, result.Device}] = struct{}{}
+		if dev := s.allocatable[result.Device]; result.ShareID != nil && dev != nil && dev.SyntheticPartition != nil {
+			continue
+		}
+		key := poolDevice{result.Pool, result.Device}
+		share, seen := requested[key]
+		requested[key] = s.isGPUShare(&result) && (share || !seen)
 	}
 	if len(requested) == 0 {
 		return nil
@@ -494,12 +507,26 @@ func validateNoOverlappingPreparedDevices(claim *resourceapi.ResourceClaim, prep
 			continue
 		}
 		for _, d := range devices {
-			if _, found := requested[poolDevice{d.PoolName, d.DeviceName}]; found {
+			share, found := requested[poolDevice{d.PoolName, d.DeviceName}]
+			if found && (!share || d.GPUShareID == "") {
 				return fmt.Errorf("device %s/%s is already prepared for claim %s", d.PoolName, d.DeviceName, otherUID)
 			}
 		}
 	}
 	return nil
+}
+
+// isGPUShare reports whether result holds part of a shared full GPU: the GPU is
+// published for sharing and the result consumed less than all of its memory. A
+// result that consumed all of it holds the GPU alone, as it would without
+// sharing, so it gets the same exclusive checks.
+func (s *DeviceState) isGPUShare(result *resourceapi.DeviceRequestAllocationResult) bool {
+	dev := s.allocatable[result.Device]
+	if result.ShareID == nil || dev == nil || dev.AmdGpu == nil || !dev.AmdGpu.AllowSharing {
+		return false
+	}
+	consumed, ok := result.ConsumedCapacity["memory"]
+	return ok && consumed.CmpInt64(dev.AmdGpu.SharedMemoryBytes()) < 0
 }
 
 // partitionSharesForClaim returns one PartitionShare per allocation result that
@@ -790,6 +817,9 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 					continue
 				}
 				if !isVFIO {
+					if s.isGPUShare(&result) {
+						return nil, fmt.Errorf("device %s is shared with other claims and cannot be converted to VFIO; do not set a memory request to use it alone", result.Device)
+					}
 					if allocDev.AmdGpu != nil {
 						physfn := filepath.Join(amdgpu.PCIDevicePath, allocDev.AmdGpu.PCIAddress, "physfn")
 						_, physfnErr := os.Lstat(physfn)
@@ -900,6 +930,9 @@ func (s *DeviceState) prepareDevicesWithCheckpoint(claim *resourceapi.ResourceCl
 			}
 			if allocDev := s.allocatable[result.Device]; allocDev != nil {
 				device.Identity = allocDev.Identity()
+			}
+			if s.isGPUShare(result) {
+				device.GPUShareID = string(*result.ShareID)
 			}
 
 			// Record the partition slot so the CDI device name is unique per share

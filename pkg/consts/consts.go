@@ -68,6 +68,10 @@ const (
 	MemoryPartitionNPS8 = "nps8"
 )
 
+// SharedMemoryStep is the granularity of a GPU memory share when WholeGPUSharing
+// is on: the smallest share, and the step every share is rounded up to.
+const SharedMemoryStep = 256 * 1024 * 1024
+
 // Default partition profile for non-partitioned GPUs
 const DefaultPartitionProfile = "spx_nps1"
 

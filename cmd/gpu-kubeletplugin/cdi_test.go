@@ -23,7 +23,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
+	cdispec "tags.cncf.io/container-device-interface/specs-go"
 )
 
 // The common CDI spec must carry the node name that the driver parsed into its
@@ -56,4 +58,34 @@ func TestCreateCommonSpecFileUsesConfiguredNodeName(t *testing.T) {
 
 	require.Contains(t, spec.Devices[0].ContainerEdits.Env, "KUBERNETES_NODE_NAME=node-from-config")
 	require.NotContains(t, spec.Devices[0].ContainerEdits.Env, "KUBERNETES_NODE_NAME=node-from-environment")
+}
+
+// One claim may hold two memory shares of the same GPU. Each needs its own CDI
+// device name, or the claim's spec has duplicate names and cannot be written.
+func TestClaimSpecFileWithTwoSharesOfOneGPU(t *testing.T) {
+	cdiRoot := t.TempDir()
+	handler, err := NewCDIHandler(&Config{flags: &Flags{cdiRoot: cdiRoot, nodeName: "node"}})
+	require.NoError(t, err)
+
+	devices := PreparedDevices{
+		{Device: drapbv1.Device{DeviceName: "gpu-1-128"}, GPUShareID: "share-1", ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"A=1"}}}},
+		{Device: drapbv1.Device{DeviceName: "gpu-1-128"}, GPUShareID: "share-2", ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"A=1"}}}},
+	}
+	require.NoError(t, handler.CreateClaimSpecFile("claim-uid", devices))
+
+	ids := handler.GetClaimDevices("claim-uid", devices)
+	require.Equal(t, []string{
+		"k8s.gpu.amd.com/gpu=common",
+		"k8s.gpu.amd.com/gpu=claim-uid-gpu-1-128-share-1",
+		"k8s.gpu.amd.com/gpu=claim-uid-gpu-1-128-share-2",
+	}, ids)
+
+	entries, err := os.ReadDir(cdiRoot)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	spec, err := cdiapi.ReadSpec(filepath.Join(cdiRoot, entries[0].Name()), 0)
+	require.NoError(t, err)
+	require.Len(t, spec.Devices, 2)
+	require.Equal(t, "claim-uid-gpu-1-128-share-1", spec.Devices[0].Name)
+	require.Equal(t, "claim-uid-gpu-1-128-share-2", spec.Devices[1].Name)
 }
